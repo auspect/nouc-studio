@@ -363,9 +363,9 @@ def ingest_document_or_image(
                     uncertainty=UncertaintyProfile(
                         extraction_confidence=c.extraction_confidence,
                         data_completeness=1.0,
-                        validation_pass_rate=1.0,
+                        validation_pass_rate=None,
                         epistemic_uncertainty_pct=round((1.0 - c.extraction_confidence) * 20.0, 2),
-                        trust_grade=TrustGrade.A_VERIFIED if c.extraction_confidence >= 0.95 else TrustGrade.B_HIGH,
+                        trust_grade=TrustGrade.B_HIGH if c.extraction_confidence >= 0.95 else TrustGrade.C_MODERATE,
                     ),
                 )
             )

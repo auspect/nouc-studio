@@ -1,12 +1,13 @@
 # Contributing to Nouc Studio
 
 Use the [public examples](examples/README.md) to reproduce the pipeline and the
-[architecture guide](docs/architecture.md) to understand its current boundaries.
+[architecture guide](docs/architecture.md) and [December 2026 redesign ADR](docs/redesign-2026-12.md)
+to understand the Marimo-first design and its boundaries.
 Review [public data and artifacts](docs/public-data.md) before staging changes.
 
 Versions come from Git commits and release tags, never from a manually edited
 package constant. See [Git versioning and tag-triggered publication](docs/publishing.md)
-for development builds, the PyPI Trusted Publisher setup and release checks.
+for development builds, the PyPI Trusted Publisher setup, and release checks.
 
 ## 1. Zero `pip` Policy
 - **Never** use `pip install` in scripts, documentation, or agent prompts.
@@ -14,31 +15,21 @@ for development builds, the PyPI Trusted Publisher setup and release checks.
 - Standalone Marimo notebooks must declare dependencies using **PEP 723** inline `# /// script` headers.
 
 ## 2. Zero Blind Trust in Parametric Knowledge
-- Before integrating or modifying calls to rapidly evolving libraries (`marimo`, `marimo-studio`, `polars`, `pointblank`, `pydantic-monty`, `google-genai`, `wigglystuff`), verify symbols empirically:
+- Before integrating or modifying calls to rapidly evolving libraries (`marimo`, `marimo-export`, `polars`, `duckdb`, `pointblank`, `pydantic-monty`), verify symbols empirically in the installed environment:
   ```bash
   uv run nouc ground --module <module_name> --symbol <SymbolName>
   ```
-- When needed, query upstream repository documentation via the DeepWiki MCP integration (`--repo owner/repo --question "..."`).
+- Never pin `marimo` to an older version in core dependencies and do not reintroduce `marimo-studio` (retired due to incompatible Marimo version pinning).
 
 ## 3. Graph-First Lineage & Epistemic Humility
-- All data sources, transformations, validations, and KPIs must be registered as typed nodes and edges in `LineageGraphEngine` (`rustworkx.PyDiGraph`).
-- Every output metric must carry an `UncertaintyProfile`, a `TrustGrade` and
-  explicit assumptions/caveats. Label heuristic sensitivity ranges with their
-  method; reserve statistical confidence intervals for a justified statistical
-  model. Represent unsupported uncertainty as unknown rather than zero.
+- All data sources, transformations, validations, notebook exports, and KPIs must be registered as typed nodes and edges in `LineageGraphEngine` (`rustworkx.PyDiGraph`).
+- Every output metric must carry an `UncertaintyProfile`, a `TrustGrade`, and explicit assumptions/caveats.
+- Label heuristic sensitivity ranges (`heuristic_range`, `uncertainty_method="quadrature_heuristic"`) honestly; reserve statistical confidence intervals for a justified statistical model. Represent missing validation or unsupported uncertainty as `None` / `"unknown"` rather than zero or unverified `A`.
 
-## 4. Dual-Tier Self-Healing Memory
-- Keep the entire `.insights/memory/` directory and the global store untracked.
-  Raw episodes may contain business data, local paths or diagnostic snippets.
-  Share reviewed, anonymized rules in documentation rather than raw JSONL.
-- Whenever you encounter a non-trivial failure (`ruff`, `ty`, `marimo` reactive DAG, `pydantic-monty`, `pointblank`, or `marimo-studio` build/validation) and verify a fix, record it so both the project-local (`.insights/memory/`) and global (`~/.nouc-studio/memory/`) stores learn from it:
-  ```bash
-  uv run nouc memory record \
-    --library "<library>" \
-    --error "<error signature>" \
-    --fix "<verified fix>" \
-    --rule "<actionable prevention rule>"
-  ```
+## 4. Workflow Friction & Adaptation Loop
+- Log avoidable rework or review findings locally with `uv run nouc friction log` (stored in gitignored `.nouc-studio/friction/journal.jsonl`, never committed or packaged).
+- Never modify agent instructions or skills for external environment incidents.
+- Promote recurring irritants into executable checks (`pytest`, `nouc verify`, `nouc check-browser`) rather than piling prose onto `AGENTS.md`. Keep `AGENTS.md` within its 80-line budget (`uv run nouc friction audit-instructions`).
 
 ## 5. Pre-Commit Verification Gate
 Before opening a Pull Request, ensure all checks pass with zero warnings/errors:
@@ -46,8 +37,7 @@ Before opening a Pull Request, ensure all checks pass with zero warnings/errors:
 uv run ruff check src tests scripts examples/offline_walkthrough.py examples/ui_contract.py
 uv run ty check src tests scripts examples/offline_walkthrough.py examples/ui_contract.py
 uv run pytest -v
+uv run nouc friction audit-instructions
 ```
 
-Run changed examples using their documented commands. For UI changes, also
-exercise the real Studio at the target and a smaller desktop viewport, following
-[studio-experience-design](skills/studio-experience-design/SKILL.md).
+Run changed examples using their documented commands. For notebook UI changes, run `uv run --with playwright nouc check-browser <app.py>` at 1440×900 and 1280×800.

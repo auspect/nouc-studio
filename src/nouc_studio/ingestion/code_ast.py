@@ -180,8 +180,8 @@ def ingest_code_file(
                 uncertainty=UncertaintyProfile(
                     extraction_confidence=1.0,
                     data_completeness=1.0,
-                    validation_pass_rate=1.0,
-                    trust_grade=TrustGrade.A_VERIFIED,
+                    validation_pass_rate=None,
+                    trust_grade=TrustGrade.C_MODERATE,
                 ),
             )
         )

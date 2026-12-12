@@ -13,7 +13,13 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from nouc_studio.graph.models import GraphNode, MetricLineageTrace, NodeKind, UncertaintyProfile
+from nouc_studio.graph.models import (
+    GraphNode,
+    MetricLineageTrace,
+    NodeKind,
+    TrustGrade,
+    UncertaintyProfile,
+)
 
 
 class MetricCardRequest(BaseModel):
@@ -54,8 +60,8 @@ def resolve_cards(proposal: ViewProposal, traces: list[MetricLineageTrace]) -> l
             "value": trace.metric_node.value_preview,
             "unit": trace.metric_node.unit,
             "trust_grade": uncertainty.trust_grade.value,
-            "heuristic_range": uncertainty.confidence_interval_95,
-            "range_method": "Nouc heuristic; not a statistical confidence interval",
+            "heuristic_range": uncertainty.heuristic_range,
+            "uncertainty_method": uncertainty.uncertainty_method,
             "assumptions": uncertainty.assumptions,
             "caveats": uncertainty.caveats,
             "trace_metric_id": metric_id,
@@ -66,10 +72,11 @@ def resolve_cards(proposal: ViewProposal, traces: list[MetricLineageTrace]) -> l
 
 
 def synthetic_trace() -> MetricLineageTrace:
-    # An intentionally incomplete trace demonstrates that the UI must retain caveats.
+    """An intentionally incomplete trace demonstrating that the UI must retain caveats."""
     uncertainty = UncertaintyProfile(
-        trust_grade="F",
+        trust_grade=TrustGrade.F_UNTRUSTED,
         validation_pass_rate=0.0,
+        uncertainty_method="unknown",
         assumptions=["Six synthetic records; this is a contract demonstration."],
         caveats=["No source or validation nodes in this standalone fixture. Uncertainty is unknown."],
     )
@@ -89,18 +96,23 @@ def synthetic_trace() -> MetricLineageTrace:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--traces", type=Path, help="Trusted local lineage_traces.json from the walkthrough.")
+    parser.add_argument("--traces", type=Path, help="Trusted local evidence/lineage_traces.json from the walkthrough.")
     parser.add_argument("--proposal", type=Path, help="JSON matching ViewProposal; otherwise selects the first metric.")
     args = parser.parse_args()
     traces = (
         [MetricLineageTrace.model_validate(item) for item in json.loads(args.traces.read_text(encoding="utf-8"))]
-        if args.traces else [synthetic_trace()]
+        if args.traces
+        else [synthetic_trace()]
     )
     if not traces:
         parser.error("No metric traces available.")
-    proposal = ViewProposal.model_validate_json(args.proposal.read_text(encoding="utf-8")) if args.proposal else ViewProposal(
-        schema_version="nouc-ui-proposal/1",
-        cards=[MetricCardRequest(component="metric_card", metric_id=traces[0].metric_node.node_id)],
+    proposal = (
+        ViewProposal.model_validate_json(args.proposal.read_text(encoding="utf-8"))
+        if args.proposal
+        else ViewProposal(
+            schema_version="nouc-ui-proposal/1",
+            cards=[MetricCardRequest(component="metric_card", metric_id=traces[0].metric_node.node_id)],
+        )
     )
     print(json.dumps(resolve_cards(proposal, traces), indent=2))
 

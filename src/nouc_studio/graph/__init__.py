@@ -9,6 +9,7 @@ from nouc_studio.graph.models import (
     NodeKind,
     SourceCoordinates,
     TrustGrade,
+    UncertaintyMethod,
     UncertaintyProfile,
 )
 from nouc_studio.graph.uncertainty import compute_trust_grade, propagate_uncertainty
@@ -22,6 +23,7 @@ __all__ = [
     "NodeKind",
     "SourceCoordinates",
     "TrustGrade",
+    "UncertaintyMethod",
     "UncertaintyProfile",
     "compute_trust_grade",
     "propagate_uncertainty",

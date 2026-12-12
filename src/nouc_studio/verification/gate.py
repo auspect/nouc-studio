@@ -1,52 +1,89 @@
-"""Unified RLVR Verification Gate (Ruff + Ty + Marimo Reactive DAG + Functional Runtime + Visual Layout + Monty Sandbox + Adaptive Memory)."""
+"""Deterministic verification gate for Marimo 0.26+ notebooks, numeric oracles, and recordings.
+
+Checks:
+- `marimo check --strict --format json`
+- Isolated `marimo export session` execution
+- Ruff / optional Ty static checks
+- Independent numeric oracle: recomputes baseline metrics directly from `data/*.parquet`
+  and verifies caller-supplied acceptance expectations (`AcceptanceCheck` / `--checks`)
+  inside Pydantic Monty's Rust sandbox (never tautological range self-checks)
+- Explicit `mak verifier` (fails when `--mak` is requested and `mak` is missing)
+- Optional `marimo-export` SHA-256 recording verification
+"""
 
 from __future__ import annotations
 
-import ast
-import importlib.util
 import json
-import re
+import os
+import shutil
 import subprocess
 import sys
-from contextlib import suppress
-from html.parser import HTMLParser
+import time
+from enum import StrEnum
 from pathlib import Path
-from textwrap import dedent
 from typing import Any
 
-import rustworkx as rx
+import polars as pl
 from pydantic import BaseModel, Field
 
-from nouc_studio.memory.models import FailureEpisode, FailureStage
-from nouc_studio.memory.store import AdaptiveMemoryStore
 from nouc_studio.verification.monty_sandbox import MontyExecutionResult, MontySandboxRunner
 
 COMMAND_TIMEOUT_SECONDS = 300.0
+_CLOCK_MARGIN_SECONDS = 1.0
 
 
-def _assignment_names(target: ast.AST) -> list[str]:
-    """Collect public identifiers from a name, starred name, or nested unpacking target."""
-    if isinstance(target, ast.Name):
-        return [target.id] if not target.id.startswith("_") else []
-    if isinstance(target, ast.Starred):
-        return _assignment_names(target.value)
-    if isinstance(target, (ast.Tuple, ast.List)):
-        return [name for element in target.elts for name in _assignment_names(element)]
-    return []
+class VerificationStage(StrEnum):
+    """Discrete deterministic verification stages."""
+
+    MARIMO_CHECK = "marimo_check"
+    MARIMO_SESSION = "marimo_session"
+    RUFF_LINT = "ruff_lint"
+    TY_TYPECHECK = "ty_typecheck"
+    NUMERIC_ORACLE = "numeric_oracle"
+    MONTY_ASSERTIONS = "monty_assertions"
+    MAK_VERIFIER = "mak_verifier"
+    RECORDING_VERIFY = "recording_verify"
+
+
+class AcceptanceCheck(BaseModel):
+    """An independently computed expected figure checked during `nouc build` and `nouc verify`."""
+
+    expected: float = Field(description="Expected numeric value computed independently of the pipeline.")
+    metric_id: str | None = Field(default=None, description="Exact metric node_id to match.")
+    label_contains: str | None = Field(
+        default=None,
+        description="Case-insensitive substring of metric label when metric_id is not fixed.",
+    )
+    tolerance: float = Field(default=1e-2, ge=0.0, description="Maximum allowed absolute difference.")
+    state: str = Field(
+        default="baseline",
+        description="Target state: 'baseline' (checked against lineage_traces.json) or a recorded state alias.",
+    )
+    description: str = Field(default="", description="Human-readable rationale from the business brief.")
+
+
+def load_acceptance_checks(path: Path) -> list[AcceptanceCheck]:
+    """Load acceptance checks from a JSON file (`list` or `{\"checks\": [...]}`)."""
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    items = raw.get("checks", []) if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        raise ValueError(f"Expected a JSON list or {{\"checks\": [...]}} in {path}")
+    return [AcceptanceCheck.model_validate(item) for item in items]
 
 
 class GateCheckResult(BaseModel):
     """Single verification stage result."""
 
-    stage: FailureStage
+    stage: VerificationStage
     passed: bool
+    skipped: bool = False
     command_or_target: str
+    duration_ms: float = 0.0
     diagnostics: list[str] = Field(default_factory=list)
-    matched_memory_remedies: list[FailureEpisode] = Field(default_factory=list)
 
 
 class VerificationSuiteReport(BaseModel):
-    """Aggregated report across all deterministic verification gates."""
+    """Aggregated report across all verification stages."""
 
     target_path: str
     all_passed: bool
@@ -54,334 +91,169 @@ class VerificationSuiteReport(BaseModel):
     monty_results: list[MontyExecutionResult] = Field(default_factory=list)
 
 
-def _is_mo_ui_call(expr: ast.AST) -> bool:
-    """Return True if `expr` is a call like `mo.ui.dropdown(...)`, `mo.ui.slider(...)`, or `mo.ui.anywidget(...)`."""
-    if not isinstance(expr, ast.Call):
-        return False
-    func = expr.func
-    return bool(
-        isinstance(func, ast.Attribute)
-        and isinstance(func.value, ast.Attribute)
-        and isinstance(func.value.value, ast.Name)
-        and func.value.value.id == "mo"
-        and func.value.attr == "ui"
-    )
+def _clean_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    env["MARIMO_SERVER_SKIP_UPDATE_CHECK"] = "1"
+    return env
 
 
-def validate_marimo_reactive_dag(notebook_path: Path) -> GateCheckResult:
-    """Parse a Marimo notebook `.py` file into a cell AST & reactive variable graph and verify DAG invariants.
-
-    Checks:
-    1. Valid Python AST syntax.
-    2. Presence of `marimo.App`.
-    3. No duplicate global variable definitions across `@app.cell` functions (`MultipleDefinitionError`).
-    4. No same-cell `UIElement.value` access (`SameCellUIValueError`).
-    5. No unbound cell parameters (`UnboundCellParameterError`).
-    6. Acyclic reactive dataflow graph (`rustworkx.is_directed_acyclic_graph`).
-    """
-    source = notebook_path.read_text(encoding="utf-8")
-    diagnostics: list[str] = []
-
-    try:
-        tree = ast.parse(source, filename=str(notebook_path))
-    except SyntaxError as exc:
-        return GateCheckResult(
-            stage=FailureStage.MARIMO_DAG,
-            passed=False,
-            command_or_target=f"marimo_ast_dag({notebook_path.name})",
-            diagnostics=[f"SyntaxError at line {exc.lineno}: {exc.msg}"],
-        )
-
-    defined_by_cell: dict[str, list[str]] = {}
-    referenced_by_cell: dict[str, set[str]] = {}
-    variable_owner: dict[str, str] = {}
-
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            is_cell = any(
-                (isinstance(dec, ast.Attribute) and dec.attr == "cell")
-                or (isinstance(dec, ast.Call) and isinstance(dec.func, ast.Attribute) and dec.func.attr == "cell")
-                for dec in node.decorator_list
-            )
-            if not is_cell:
-                continue
-
-            cell_name = f"{node.name}@L{node.lineno}"
-            refs = {arg.arg for arg in node.args.args}
-            referenced_by_cell[cell_name] = refs
-
-            defs: list[str] = []
-            cell_ui_vars: set[str] = set()
-
-            # Check statements in cell body
-            for stmt in ast.walk(node):
-                if isinstance(stmt, ast.Assign) and _is_mo_ui_call(stmt.value):
-                    for target in stmt.targets:
-                        if isinstance(target, ast.Name):
-                            cell_ui_vars.add(target.id)
-
-            if cell_ui_vars:
-                for subnode in ast.walk(node):
-                    if (
-                        isinstance(subnode, ast.Attribute)
-                        and subnode.attr == "value"
-                        and isinstance(subnode.value, ast.Name)
-                        and subnode.value.id in cell_ui_vars
-                    ):
-                        diagnostics.append(
-                            f"SameCellUIValueError: Cell '{cell_name}' accesses '{subnode.value.id}.value' in the same cell that creates UIElement '{subnode.value.id}'. Move '.value' access to a downstream cell."
-                        )
-
-            # In Marimo, a cell's exported definitions are either its return tuple or top-level assigned non-underscore variables
-            for stmt in node.body:
-                if isinstance(stmt, ast.Return) and stmt.value is not None:
-                    if isinstance(stmt.value, ast.Tuple):
-                        for elt in stmt.value.elts:
-                            if isinstance(elt, ast.Name) and not elt.id.startswith("_") and elt.id not in refs:
-                                defs.append(elt.id)
-                    elif isinstance(stmt.value, ast.Name) and not stmt.value.id.startswith("_") and stmt.value.id not in refs:
-                        defs.append(stmt.value.id)
-                elif isinstance(stmt, ast.Assign):
-                    for target in stmt.targets:
-                        defs.extend(_assignment_names(target))
-                elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
-                    # `x: int` only annotates; it binds nothing at runtime.
-                    defs.extend(_assignment_names(stmt.target))
-                elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
-                    for alias in stmt.names:
-                        bound = alias.asname or alias.name.split(".")[0]
-                        if not bound.startswith("_"):
-                            defs.append(bound)
-
-            dedup_defs = list(dict.fromkeys(defs))
-            defined_by_cell[cell_name] = dedup_defs
-
-            for var_name in dedup_defs:
-                if var_name in variable_owner and variable_owner[var_name] != cell_name:
-                    diagnostics.append(
-                        f"MultipleDefinitionError: Variable '{var_name}' is defined in both '{variable_owner[var_name]}' and '{cell_name}'."
-                    )
-                else:
-                    variable_owner[var_name] = cell_name
-
-    # Build cell dependency graph in Rustworkx to check for unbound parameters and reactive cycles
-    dag: rx.PyDiGraph[str, str] = rx.PyDiGraph()
-    cell_idx_map: dict[str, int] = {}
-    for cell_name in defined_by_cell:
-        cell_idx_map[cell_name] = dag.add_node(cell_name)
-
-    for consumer_cell, refs in referenced_by_cell.items():
-        for ref_var in refs:
-            producer_cell = variable_owner.get(ref_var)
-            if producer_cell is None or producer_cell == consumer_cell:
-                diagnostics.append(
-                    f"UnboundCellParameterError: Cell '{consumer_cell}' depends on parameter '{ref_var}', which is not exported by any cell in '{notebook_path.name}'."
-                )
-            else:
-                dag.add_edge(cell_idx_map[producer_cell], cell_idx_map[consumer_cell], ref_var)
-
-    if not rx.is_directed_acyclic_graph(dag):
-        diagnostics.append("CycleError: Marimo reactive cell graph contains a dependency cycle.")
-
-    return GateCheckResult(
-        stage=FailureStage.MARIMO_DAG,
-        passed=len(diagnostics) == 0,
-        command_or_target=f"marimo_ast_dag({notebook_path.name})",
-        diagnostics=diagnostics,
-    )
+def _resolve_recording_dir(
+    notebook_path: Path,
+    recording_dir: Path | None,
+    *,
+    auto_detect: bool,
+) -> Path | None:
+    """Resolve an explicit recording path or auto-detect a sibling `recording/recording.json`."""
+    if recording_dir is not None:
+        return recording_dir
+    if not auto_detect:
+        return None
+    sibling = notebook_path.resolve().parent / "recording"
+    if (sibling / "recording.json").is_file():
+        return sibling
+    return None
 
 
-def _execute_marimo_notebook_in_process(notebook_path: Path) -> tuple[list[Any], dict[str, Any], list[str]]:
-    """Import and execute `app.run()` on a Marimo notebook file, returning `(outputs, defs, diagnostics)`."""
-    diagnostics: list[str] = []
-    try:
-        spec = importlib.util.spec_from_file_location(f"_nouc_nb_{notebook_path.stem}", notebook_path)
-        if spec is None or spec.loader is None:
-            return [], {}, [f"ImportError: Unable to load module spec for {notebook_path}"]
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        app_obj = getattr(mod, "app", None)
-        if app_obj is None:
-            return [], {}, [f"RuntimeError: No `app = marimo.App(...)` found in {notebook_path.name}"]
-        outputs, defs = app_obj.run()
-        out_list = list(outputs) if outputs is not None else []
-        defs_dict = dict(defs) if defs is not None else {}
-
-        for idx, out in enumerate(out_list):
-            if isinstance(out, BaseException):
-                diagnostics.append(f"CellOutputException[cell #{idx}]: {type(out).__name__}: {out}")
-            elif out is not None and "Error" in type(out).__name__ and hasattr(out, "msg"):
-                diagnostics.append(f"MarimoCellError[cell #{idx}]: {type(out).__name__}: {getattr(out, 'msg', out)}")
-
-        if not defs_dict:
-            diagnostics.append(f"EmptyNotebookDefsError: app.run() produced 0 exported definitions in {notebook_path.name}")
-
-        return out_list, defs_dict, diagnostics
-    except Exception as exc:
-        return [], {}, [f"{type(exc).__name__}: {exc}"]
-
-
-def _bad_katex_text_commands(text: str) -> list[str]:
-    return re.findall(r"\\(?:text|mathrm)\{[^{}]*(?<!\\)_[^{}]*\}", text)
-
-
-class _RenderedHtmlAudit(HTMLParser):
-    """Inspect visible DOM and JSON-backed HTML without interpreting literal code as HTML.
-
-    This is a rendering heuristic, not a browser layout or geometry measurement.
-    Marimo embeds callout bodies as HTML-escaped JSON strings in ``data-html``.
-    HTMLParser decodes the attribute entities once; json.loads decodes the string.
-    Parsing each resulting fragment also handles callouts nested inside callouts.
-    """
-
-    _VOID_TAGS = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
-    # Installed marimo/_plugins/stateless/callout.py supplies args["html"] to
-    # build_stateless_plugin. Ordinary HTML data-* attributes have no JSON contract.
-    _JSON_HTML_COMPONENTS = {"marimo-callout-output"}
-
-    def __init__(self, label: str, *, in_card: bool = False, depth: int = 0) -> None:
-        super().__init__(convert_charrefs=True)
-        self.label = label
-        self.in_card = in_card
-        self.depth = depth
-        self.diagnostics: list[str] = []
-        self._stack: list[tuple[str, set[str]]] = []
-        self._pre_blocks: list[tuple[int, bool, list[str]]] = []
-        self._visible_text: list[str] = []
-        self._math_text: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attributes = dict(attrs)
-        classes = set((attributes.get("class") or "").split())
-        ancestors = self._stack + [(tag, classes)]
-        in_code = any(name in {"pre", "code", "script", "style"} for name, _ in self._stack)
-        in_card = self.in_card or any(
-            name == "marimo-callout-output" or any(value == "card" or value.endswith("-card") for value in tokens)
-            for name, tokens in ancestors
-        )
-        if not in_code:
-            if tag == "marimo-error" or tag.startswith("marimo-error-"):
-                self.diagnostics.append(f"VisualErrorTraceback[{self.label}]: Rendered DOM contains a marimo error element.")
-            if "katex-error" in classes:
-                self.diagnostics.append(f"VisualKaTeXSyntaxError[{self.label}]: Rendered DOM contains a KaTeX error element.")
-            embedded = attributes.get("data-html")
-            if embedded is not None and tag in self._JSON_HTML_COMPONENTS:
-                try:
-                    decoded = json.loads(embedded)
-                except (ValueError, TypeError):
-                    self.diagnostics.append(f"VisualEmbeddedHtmlError[{self.label}]: data-html is not valid JSON.")
-                else:
-                    if isinstance(decoded, str):
-                        if self.depth >= 16:
-                            self.diagnostics.append(f"VisualEmbeddedHtmlError[{self.label}]: Nested data-html exceeds the DOM audit depth limit (16).")
-                        else:
-                            child = _RenderedHtmlAudit(self.label, in_card=in_card, depth=self.depth + 1)
-                            child.feed(decoded)
-                            child.close()
-                            self.diagnostics.extend(child.finish())
-        if tag == "pre":
-            # Fenced examples carry codehilite; explicit/guessed source languages
-            # also distinguish real Python/SQL/etc. from a misindented prose card.
-            intentional_code = any(
-                "codehilite" in tokens or any(
-                    value.startswith("language-") and value not in {"language-markdown", "language-md", "language-scdoc", "language-text"}
-                    for value in tokens
-                )
-                for _, tokens in ancestors
-            )
-            self._pre_blocks.append((len(self._stack), in_card and not intentional_code, []))
-        elif tag == "code" and classes and self._pre_blocks:
-            level, candidate, text = self._pre_blocks[-1]
-            if any(value.startswith("language-") for value in classes):
-                self._pre_blocks[-1] = (level, False, text)
-        if tag not in self._VOID_TAGS:
-            self._stack.append((tag, classes))
-
-    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        self.handle_starttag(tag, attrs)
-        if tag not in self._VOID_TAGS:
-            self.handle_endtag(tag)
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag == "pre" and self._pre_blocks:
-            _, candidate, text = self._pre_blocks.pop()
-            source = "".join(text)
-            # Markdown has already consumed four spaces to create this pre block;
-            # template interpolation can leave any additional indentation behind.
-            if candidate and re.search(r"(?m)^[ \t]*#{1,6}[ \t]+\S", source):
-                # A Python comment/string may itself contain Markdown headings.
-                # Preserve executable source examples even without a language hint.
-                python_source = False
-                with suppress(SyntaxError):
-                    python_source = bool(ast.parse(dedent(source)).body)
-                if not python_source:
-                    self.diagnostics.append(
-                        f"VisualMarkdownCodeBlock[{self.label}]: A Markdown heading appears as literal code in a callout/card. Check mixed indentation; use a fenced code block for intentional source examples."
-                    )
-        for index in range(len(self._stack) - 1, -1, -1):
-            if self._stack[index][0] == tag:
-                del self._stack[index:]
-                break
-
-    def handle_data(self, data: str) -> None:
-        for _, _, text in self._pre_blocks:
-            text.append(data)
-        if not any(tag in {"pre", "code", "script", "style"} for tag, _ in self._stack):
-            self._visible_text.append(data)
-            if any(tag == "marimo-tex" or "arithmatex" in classes for tag, classes in self._stack):
-                self._math_text.append(data)
-
-    def finish(self) -> list[str]:
-        if "Traceback (most recent call last)" in "".join(self._visible_text):
-            self.diagnostics.append(f"VisualErrorTraceback[{self.label}]: Rendered text contains an unhandled Python traceback.")
-        bad_katex = _bad_katex_text_commands("".join(self._math_text))
-        if bad_katex:
-            self.diagnostics.append(
-                f"VisualKaTeXSyntaxError[{self.label}]: Unescaped underscore inside LaTeX \\text{{...}} or \\mathrm{{...}}: {bad_katex[:2]}"
-            )
-        return list(dict.fromkeys(self.diagnostics))
+def _match_metric(metrics: list[dict[str, Any]], check: AcceptanceCheck) -> dict[str, Any] | None:
+    if check.metric_id:
+        for item in metrics:
+            if item.get("metric_id") == check.metric_id:
+                return item
+    if check.label_contains:
+        needle = check.label_contains.lower()
+        for item in metrics:
+            if needle in str(item.get("label", "")).lower():
+                return item
+    return None
 
 
 class VerificationGate:
-    """Executes Ruff, Ty, Marimo DAG, Functional Runtime, Visual Layout, and Monty Sandbox checks with Adaptive Memory."""
+    """Executes Marimo 0.26+ native checks, numeric oracles, Ruff/Ty, Monty, mak, and recording gates."""
 
     def __init__(
         self,
-        memory: AdaptiveMemoryStore,
         cwd: Path | None = None,
         *,
         command_timeout: float = COMMAND_TIMEOUT_SECONDS,
+        monty_timeout_secs: float = 2.0,
     ) -> None:
-        self.memory = memory
         self.cwd = cwd or Path.cwd()
         self.command_timeout = command_timeout
-        self.monty = MontySandboxRunner()
+        self.monty = MontySandboxRunner(max_duration_secs=monty_timeout_secs)
 
-    def _run_command(self, cmd: list[str]) -> tuple[bool, list[str]]:
-        """Run a bounded verification command and collect failure diagnostics."""
+    def _run_command(
+        self,
+        cmd: list[str],
+        *,
+        cwd: Path | None = None,
+    ) -> tuple[int | None, str, str, float]:
+        t0 = time.perf_counter()
         try:
             proc = subprocess.run(
-                cmd, cwd=self.cwd, capture_output=True, text=True, check=False,
+                cmd,
+                cwd=cwd or self.cwd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
                 timeout=self.command_timeout,
+                env=_clean_env(),
             )
+            dt = round((time.perf_counter() - t0) * 1000.0, 2)
+            return proc.returncode, proc.stdout, proc.stderr, dt
         except subprocess.TimeoutExpired:
-            return False, [f"Command timeout after {self.command_timeout:g}s: {' '.join(cmd)}"]
-        passed = proc.returncode == 0
-        diagnostics = (
-            [line for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip()]
-            if not passed else []
-        )
-        return passed, diagnostics
+            dt = round((time.perf_counter() - t0) * 1000.0, 2)
+            return None, "", f"Command timeout after {self.command_timeout:g}s: {' '.join(cmd)}", dt
 
-    def _attach_remedies(self, result: GateCheckResult, library: str) -> GateCheckResult:
-        if result.passed:
-            return result
-        combined_err = "\n".join(result.diagnostics)
-        remedies = self.memory.find_similar_failures(combined_err, library=library, top_k=3)
-        return result.model_copy(update={"matched_memory_remedies": remedies})
+    def run_marimo_check(self, notebook_path: Path) -> GateCheckResult:
+        """Run `marimo check --strict --format json` against the installed Marimo 0.26+ CLI."""
+        cmd = [sys.executable, "-m", "marimo", "check", "--strict", "--format", "json", str(notebook_path)]
+        rc, stdout, stderr, dt = self._run_command(cmd)
+        diagnostics: list[str] = []
+        if rc is None:
+            diagnostics.append(stderr)
+        else:
+            parsed: dict[str, Any] | None = None
+            if "{" in stdout:
+                try:
+                    parsed = json.loads(stdout[stdout.index("{") :])
+                except ValueError:
+                    parsed = None
+            if parsed is not None:
+                for issue in parsed.get("issues", []):
+                    if issue.get("type") == "diagnostic":
+                        code = issue.get("code", "M?")
+                        sev = issue.get("severity", "error")
+                        line = issue.get("line")
+                        msg = issue.get("message", "")
+                        loc = f"L{line}" if line else "notebook"
+                        diagnostics.append(f"[{sev}/{code} {loc}] {msg}")
+            if rc != 0 and not diagnostics:
+                diagnostics = [
+                    line for line in (stdout + "\n" + stderr).splitlines() if line.strip()
+                ][:10] or [f"marimo check exited with code {rc}"]
+        return GateCheckResult(
+            stage=VerificationStage.MARIMO_CHECK,
+            passed=rc == 0 and len(diagnostics) == 0,
+            command_or_target=" ".join(cmd),
+            duration_ms=dt,
+            diagnostics=diagnostics,
+        )
+
+    def run_marimo_session_execution(self, notebook_path: Path) -> GateCheckResult:
+        """Execute every cell in an isolated process via `marimo export session` and inspect cell errors."""
+        resolved = notebook_path.resolve()
+        cmd = [
+            sys.executable,
+            "-m",
+            "marimo",
+            "export",
+            "session",
+            "--force-overwrite",
+            "--no-sandbox",
+            resolved.name,
+        ]
+        started = time.time()
+        rc, stdout, stderr, dt = self._run_command(cmd, cwd=resolved.parent)
+        session_file = resolved.parent / "__marimo__" / "session" / f"{resolved.name}.json"
+        diagnostics: list[str] = []
+
+        if rc is None:
+            diagnostics.append(stderr)
+        elif not session_file.exists() or session_file.stat().st_mtime < started - _CLOCK_MARGIN_SECONDS:
+            tail = (stderr or stdout).strip()[-600:]
+            diagnostics.append(tail or f"marimo export session produced no snapshot (exit={rc}).")
+        else:
+            try:
+                payload = json.loads(session_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                diagnostics.append(f"Failed to parse session snapshot: {exc}")
+            else:
+                cells = payload.get("cells", [])
+                if not cells:
+                    diagnostics.append("Session snapshot contains 0 cells.")
+                for cell in cells:
+                    cell_id = cell.get("id", "unknown")
+                    for output in cell.get("outputs", []):
+                        if output.get("type") == "error":
+                            evalue = (output.get("evalue") or output.get("ename") or "CellError").strip()
+                            if evalue.startswith("An ancestor raised an exception"):
+                                continue
+                            diagnostics.append(f"Cell[{cell_id}]: {evalue}")
+            if rc != 0 and not diagnostics:
+                diagnostics.append((stderr or stdout).strip()[-600:] or f"marimo export session exited {rc}")
+
+        return GateCheckResult(
+            stage=VerificationStage.MARIMO_SESSION,
+            passed=rc == 0 and len(diagnostics) == 0,
+            command_or_target=" ".join(cmd),
+            duration_ms=dt,
+            diagnostics=diagnostics,
+        )
 
     def run_ruff_check(self, target: Path) -> GateCheckResult:
-        """Run `ruff check` on the target file or directory."""
         cmd = [
             sys.executable,
             "-m",
@@ -393,187 +265,368 @@ class VerificationGate:
             "E501,B018",
             str(target),
         ]
-        passed, diags = self._run_command(cmd)
-        res = GateCheckResult(
-            stage=FailureStage.RUFF_LINT,
-            passed=passed,
-            command_or_target=" ".join(cmd),
-            diagnostics=diags,
+        rc, stdout, stderr, dt = self._run_command(cmd)
+        diagnostics = (
+            [line for line in (stdout + "\n" + stderr).splitlines() if line.strip()]
+            if rc != 0
+            else []
         )
-        return self._attach_remedies(res, library="ruff")
+        return GateCheckResult(
+            stage=VerificationStage.RUFF_LINT,
+            passed=rc == 0,
+            command_or_target=" ".join(cmd),
+            duration_ms=dt,
+            diagnostics=diagnostics,
+        )
 
     def run_ty_check(self, target: Path) -> GateCheckResult:
-        """Run Astral's `ty check` on the target file or directory."""
         cmd = [sys.executable, "-m", "ty", "check", str(target)]
-        passed, diags = self._run_command(cmd)
-        res = GateCheckResult(
-            stage=FailureStage.TY_TYPECHECK,
-            passed=passed,
-            command_or_target=" ".join(cmd),
-            diagnostics=diags,
+        rc, stdout, stderr, dt = self._run_command(cmd)
+        diagnostics = (
+            [line for line in (stdout + "\n" + stderr).splitlines() if line.strip()]
+            if rc != 0
+            else []
         )
-        return self._attach_remedies(res, library="ty")
-
-    def run_marimo_check(self, notebook_path: Path) -> GateCheckResult:
-        """Run AST reactive DAG validation + `marimo check` CLI on a Marimo notebook."""
-        dag_res = validate_marimo_reactive_dag(notebook_path)
-        if not dag_res.passed:
-            return self._attach_remedies(dag_res, library="marimo")
-
-        cmd = [sys.executable, "-m", "marimo", "check", str(notebook_path)]
-        passed, diags = self._run_command(cmd)
-        res = GateCheckResult(
-            stage=FailureStage.MARIMO_DAG,
-            passed=passed,
+        return GateCheckResult(
+            stage=VerificationStage.TY_TYPECHECK,
+            passed=rc == 0,
             command_or_target=" ".join(cmd),
-            diagnostics=diags,
+            duration_ms=dt,
+            diagnostics=diagnostics,
         )
-        return self._attach_remedies(res, library="marimo")
 
-    def run_functional_runtime_check(
+    def run_mak_verifier(
         self,
         notebook_path: Path,
         *,
-        _precomputed_run: tuple[list[Any], dict[str, Any], list[str]] | None = None,
+        mak_executable: str | None = None,
+        require_installed: bool = True,
     ) -> GateCheckResult:
-        """Execute `app.run()` on the Marimo notebook to verify functional runtime execution with zero cell errors."""
-        _, _, diags = _precomputed_run or _execute_marimo_notebook_in_process(notebook_path)
-        res = GateCheckResult(
-            stage=FailureStage.RUNTIME_EXECUTION,
-            passed=len(diags) == 0,
-            command_or_target=f"marimo_app_run({notebook_path.name})",
-            diagnostics=diags,
-        )
-        return self._attach_remedies(res, library="marimo")
+        """Run external `mak verifier --sans-execution --json`.
 
-    def run_visual_layout_check(
-        self,
-        notebook_path: Path,
-        *,
-        _precomputed_run: tuple[list[Any], dict[str, Any], list[str]] | None = None,
-    ) -> GateCheckResult:
-        """Apply DOM/template heuristics; browser geometry and visual review remain separate checks."""
-        outputs, defs, run_diags = _precomputed_run or _execute_marimo_notebook_in_process(notebook_path)
-        diags: list[str] = []
-        if run_diags:
-            diags.extend(f"RuntimePrerequisiteError: {d}" for d in run_diags)
-        else:
-            # 1. Inspect rendered HTML of all cell outputs & exported visual blocks
-            for idx, out in enumerate(outputs):
-                if out is not None and hasattr(out, "_mime_"):
-                    try:
-                        mime_type, html_payload = out._mime_()
-                        if isinstance(html_payload, str):
-                            html_audit = _RenderedHtmlAudit(f"cell #{idx}")
-                            html_audit.feed(html_payload)
-                            html_audit.close()
-                            diags.extend(html_audit.finish())
-                            # Check Mermaid node density so diagrams are visually readable
-                            if "marimo-mermaid" in html_payload:
-                                node_defs = re.findall(r'\["[^"]+"\]', html_payload)
-                                if len(node_defs) > 35:
-                                    diags.append(
-                                        f"VisualMermaidOvercrowding[cell #{idx}]: Mermaid diagram contains {len(node_defs)} nodes (>35 max legible limit). Scope diagram to a focused subgraph."
-                                    )
-                    except Exception as exc:
-                        diags.append(f"VisualMimeRenderError[cell #{idx}]: {type(exc).__name__}: {exc}")
-
-            # 1b. Also check traces_payload formulas directly for KaTeX underscore errors
-            for trace_item in defs.get("traces_payload") or []:
-                if isinstance(trace_item, dict):
-                    proof_str = str(trace_item.get("natural_language_proof", ""))
-                    bad_proof_katex = _bad_katex_text_commands(proof_str)
-                    if bad_proof_katex:
-                        diags.append(
-                            f"VisualKaTeXSyntaxError[trace]: Unescaped underscore in natural_language_proof LaTeX formula: {bad_proof_katex[:2]}"
+        When explicitly requested (`require_installed=True`, default), a missing
+        `mak` executable fails the gate instead of silently returning exit 0.
+        """
+        exe = mak_executable or shutil.which("mak")
+        if not exe:
+            return GateCheckResult(
+                stage=VerificationStage.MAK_VERIFIER,
+                passed=not require_installed,
+                skipped=not require_installed,
+                command_or_target="mak verifier (not installed on PATH)",
+                diagnostics=[
+                    "`mak` (marimo-agent-kit) was explicitly requested via --mak, "
+                    "but no `mak` executable was found on PATH."
+                ],
+            )
+        cmd = [exe, "verifier", "--sans-execution", "--json", str(notebook_path)]
+        rc, stdout, stderr, dt = self._run_command(cmd)
+        diagnostics: list[str] = []
+        if rc is None:
+            diagnostics.append(stderr)
+        elif "{" in stdout:
+            try:
+                raw = json.loads(stdout[stdout.index("[") if "[" in stdout[:5] else stdout.index("{") :])
+                item = raw[0] if isinstance(raw, list) and raw else raw
+                for diag in item.get("diagnostics", []):
+                    if diag.get("gravite") in ("erreur", "avertissement"):
+                        diagnostics.append(
+                            f"[{diag['gravite']}/{diag['code']}] {diag.get('etiquette', '')}: {diag.get('message', '')}"
                         )
-                        break
+            except (ValueError, KeyError, TypeError):
+                if rc != 0:
+                    diagnostics.append((stderr or stdout).strip()[-400:])
+        elif rc != 0:
+            diagnostics.append((stderr or stdout).strip()[-400:] or f"mak verifier exited {rc}")
+        return GateCheckResult(
+            stage=VerificationStage.MAK_VERIFIER,
+            passed=rc == 0 and len(diagnostics) == 0,
+            command_or_target=" ".join(cmd),
+            duration_ms=dt,
+            diagnostics=diagnostics,
+        )
 
-            # 2. Check KPI section horizontal row density if present
-            kpi_sec = defs.get("kpi_section")
-            if kpi_sec is not None and hasattr(kpi_sec, "_mime_"):
-                _, kpi_html = kpi_sec._mime_()
-                # Count how many horizontal flex rows vs callouts exist
-                callout_count = kpi_html.count("<marimo-callout-output")
-                row_count = kpi_html.count("flex-direction: row")
-                if callout_count > 4 and row_count <= 1:
-                    diags.append(
-                        f"VisualHorizontalOverflowError: kpi_section packs {callout_count} KPI callout cards into {row_count} horizontal row(s), causing severe horizontal card squishing."
+    def run_numeric_oracle(
+        self,
+        notebook_path: Path,
+        *,
+        acceptance_checks: list[AcceptanceCheck] | None = None,
+        recording_dir: Path | None = None,
+    ) -> tuple[GateCheckResult, list[MontyExecutionResult]]:
+        """Independently recompute baseline metrics from `data/*.parquet` and verify acceptance expectations.
+
+        1. Reads `data/*.parquet` directly and cross-checks every tabular metric recorded in
+           `evidence/lineage_traces.json` via Monty (`abs(recomputed - recorded) <= tol`).
+        2. Evaluates all supplied acceptance checks (or `evidence/acceptance_checks.json` if present)
+           against baseline traces and/or verified `marimo-export` recording states.
+        """
+        t0 = time.perf_counter()
+        nb_dir = notebook_path.resolve().parent
+        data_dir = nb_dir / "data"
+        evidence_dir = nb_dir / "evidence"
+        traces_file = evidence_dir / "lineage_traces.json"
+        default_checks_file = evidence_dir / "acceptance_checks.json"
+
+        checks_to_run: list[AcceptanceCheck] = list(acceptance_checks or [])
+        if not checks_to_run and default_checks_file.is_file():
+            try:
+                checks_to_run = load_acceptance_checks(default_checks_file)
+            except (OSError, ValueError) as exc:
+                dt = round((time.perf_counter() - t0) * 1000.0, 2)
+                return (
+                    GateCheckResult(
+                        stage=VerificationStage.NUMERIC_ORACLE,
+                        passed=False,
+                        command_or_target=str(default_checks_file),
+                        duration_ms=dt,
+                        diagnostics=[f"Invalid acceptance checks file: {exc}"],
+                    ),
+                    [],
+                )
+
+        diagnostics: list[str] = []
+        monty_results: list[MontyExecutionResult] = []
+        checked_count = 0
+
+        baseline_metrics: list[dict[str, Any]] = []
+        if traces_file.is_file():
+            try:
+                traces = json.loads(traces_file.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                diagnostics.append(f"Failed to read {traces_file.name}: {exc}")
+                traces = []
+
+            table_cache: dict[str, pl.DataFrame] = {}
+            for trace in traces:
+                metric = trace.get("metric_node") or {}
+                metric_id = str(metric.get("node_id", ""))
+                label = str(metric.get("label", ""))
+                recorded = metric.get("value_preview")
+                meta = metric.get("metadata") or {}
+                baseline_metrics.append(
+                    {"metric_id": metric_id, "label": label, "value": recorded}
+                )
+
+                table_id = meta.get("table_id")
+                column_name = meta.get("column_name")
+                aggregation = meta.get("aggregation")
+                if (
+                    not isinstance(recorded, (int, float))
+                    or isinstance(recorded, bool)
+                    or not isinstance(table_id, str)
+                    or not isinstance(aggregation, str)
+                ):
+                    continue
+
+                pq_path = data_dir / f"{table_id}.parquet"
+                if not pq_path.is_file():
+                    continue
+                if table_id not in table_cache:
+                    table_cache[table_id] = pl.read_parquet(pq_path)
+                df = table_cache[table_id]
+
+                recomputed: float | None = None
+                if aggregation == "count" and column_name == "*":
+                    recomputed = float(df.height)
+                elif isinstance(column_name, str) and column_name in df.columns:
+                    col_series = df[column_name].drop_nulls()
+                    if aggregation == "sum":
+                        val = col_series.sum()
+                        recomputed = round(float(val), 4) if isinstance(val, (int, float)) else 0.0
+                    elif aggregation == "mean" and col_series.len() > 0:
+                        val = col_series.mean()
+                        recomputed = round(float(val), 4) if isinstance(val, (int, float)) else 0.0
+
+                if recomputed is not None:
+                    res = self.monty.run_snippet(
+                        "abs(recorded - recomputed) <= tol",
+                        inputs={
+                            "recorded": float(recorded),
+                            "recomputed": float(recomputed),
+                            "tol": 1e-2,
+                        },
+                    )
+                    monty_results.append(res)
+                    checked_count += 1
+                    if not res.succeeded or res.return_value is not True:
+                        diagnostics.append(
+                            f"Parquet recomputation mismatch for {metric_id}: "
+                            f"recorded={recorded}, recomputed={recomputed}."
+                        )
+
+        state_metrics_cache: dict[str, list[dict[str, Any]]] = {"baseline": baseline_metrics}
+        if checks_to_run:
+            from nouc_studio.export.recorder import read_recording_state
+
+            for chk in checks_to_run:
+                state_name = chk.state
+                if state_name not in state_metrics_cache:
+                    if recording_dir is None or not recording_dir.exists():
+                        diagnostics.append(
+                            f"Acceptance check for state '{state_name}' requires --recording <dir>."
+                        )
+                        continue
+                    try:
+                        state_data = read_recording_state(recording_dir, state_name)
+                        raw_summary = state_data.get("metrics_summary") or {}
+                        state_metrics_cache[state_name] = list(raw_summary.get("metrics") or [])
+                    except Exception as exc:
+                        diagnostics.append(f"Failed to read recorded state '{state_name}': {exc}")
+                        continue
+
+                matched = _match_metric(state_metrics_cache[state_name], chk)
+                target_desc = chk.metric_id or chk.label_contains or "unspecified"
+                if matched is None:
+                    diagnostics.append(
+                        f"Acceptance check target '{target_desc}' not found in state '{state_name}'."
+                    )
+                    continue
+                observed = matched.get("value")
+                if not isinstance(observed, (int, float)) or isinstance(observed, bool):
+                    diagnostics.append(
+                        f"Acceptance check target '{target_desc}' in state '{state_name}' is non-numeric ({observed!r})."
+                    )
+                    continue
+
+                res = self.monty.run_snippet(
+                    "abs(observed - expected) <= tol",
+                    inputs={
+                        "observed": float(observed),
+                        "expected": float(chk.expected),
+                        "tol": float(chk.tolerance),
+                    },
+                )
+                monty_results.append(res)
+                checked_count += 1
+                if not res.succeeded or res.return_value is not True:
+                    diagnostics.append(
+                        f"Acceptance check failed [{state_name}/{target_desc}]: "
+                        f"observed={observed}, expected={chk.expected} (tol={chk.tolerance})."
                     )
 
-            # 3. Check studio multi-view HTML templates if present alongside the notebook
-            views_dir = notebook_path.parent / "views"
-            if views_dir.is_dir():
-                for view_html_path in sorted(views_dir.glob("*/index.html")):
-                    html_text = view_html_path.read_text(encoding="utf-8")
-                    view_slug = view_html_path.parent.name
-                    if "grid-template-columns" not in html_text and "display: grid" not in html_text:
-                        diags.append(
-                            f"VisualTemplateGridMissing[{view_slug}]: {view_html_path.name} is missing responsive CSS Grid layout rules."
-                        )
-                    if "<marimo-cell" not in html_text and "<marimo-output" not in html_text:
-                        diags.append(
-                            f"VisualTemplateBindingsMissing[{view_slug}]: {view_html_path.name} contains no <marimo-cell> or <marimo-output> projections."
-                        )
+        dt = round((time.perf_counter() - t0) * 1000.0, 2)
+        if checked_count == 0 and not diagnostics:
+            return (
+                GateCheckResult(
+                    stage=VerificationStage.NUMERIC_ORACLE,
+                    passed=True,
+                    skipped=True,
+                    command_or_target="numeric_oracle (no parquet/evidence or acceptance checks found)",
+                    duration_ms=dt,
+                    diagnostics=["Skipped: no evidence traces or acceptance checks alongside notebook."],
+                ),
+                monty_results,
+            )
 
-        res = GateCheckResult(
-            stage=FailureStage.VISUAL_INSPECTION,
-            passed=len(diags) == 0,
-            command_or_target=f"visual_dom_audit({notebook_path.name})",
-            diagnostics=diags,
+        return (
+            GateCheckResult(
+                stage=VerificationStage.NUMERIC_ORACLE,
+                passed=len(diagnostics) == 0,
+                command_or_target=f"independent parquet recomputation + {len(checks_to_run)} acceptance checks ({checked_count} Monty checks)",
+                duration_ms=dt,
+                diagnostics=diagnostics,
+            ),
+            monty_results,
         )
-        return self._attach_remedies(res, library="marimo-studio")
+
+    def run_monty_assertions(
+        self,
+        assertions: list[tuple[str, dict[str, Any]]] | list[str],
+    ) -> tuple[GateCheckResult, list[MontyExecutionResult]]:
+        """Evaluate caller-supplied domain or metric assertions inside Pydantic Monty's Rust sandbox."""
+        t0 = time.perf_counter()
+        results: list[MontyExecutionResult] = []
+        diagnostics: list[str] = []
+        for entry in assertions:
+            snippet, inputs = entry if isinstance(entry, tuple) else (entry, {})
+            res = self.monty.run_snippet(snippet, inputs=inputs)
+            results.append(res)
+            if not res.succeeded:
+                diagnostics.append(f"MontyError({snippet!r}): {res.error_type}: {res.error_message}")
+            elif res.return_value is not True:
+                diagnostics.append(f"MontyAssertionFailed({snippet!r}): returned {res.return_value!r}, expected True")
+        dt = round((time.perf_counter() - t0) * 1000.0, 2)
+        return (
+            GateCheckResult(
+                stage=VerificationStage.MONTY_ASSERTIONS,
+                passed=len(diagnostics) == 0,
+                command_or_target=f"pydantic-monty ({len(assertions)} assertions)",
+                duration_ms=dt,
+                diagnostics=diagnostics,
+            ),
+            results,
+        )
+
+    def run_recording_verify(self, recording_dir: Path) -> GateCheckResult:
+        """Verify SHA-256 content digests of a `marimo-export` Recording v1 directory."""
+        from nouc_studio.export.recorder import verify_recording
+
+        t0 = time.perf_counter()
+        ok, detail = verify_recording(recording_dir)
+        dt = round((time.perf_counter() - t0) * 1000.0, 2)
+        return GateCheckResult(
+            stage=VerificationStage.RECORDING_VERIFY,
+            passed=ok,
+            command_or_target=f"marimo_export.open_recording({recording_dir.name}).verify()",
+            duration_ms=dt,
+            diagnostics=[] if ok else [detail],
+        )
 
     def verify_notebook(
         self,
         notebook_path: Path,
         *,
-        monty_assertions: list[str] | None = None,
+        monty_assertions: list[tuple[str, dict[str, Any]]] | list[str] | None = None,
+        acceptance_checks: list[AcceptanceCheck] | None = None,
         run_ty: bool = False,
-        run_runtime: bool = True,
-        run_visual: bool = True,
+        run_session: bool = True,
+        run_mak: bool = False,
+        recording_dir: Path | None = None,
+        auto_detect_recording: bool = True,
     ) -> VerificationSuiteReport:
-        """Run the full verification gate (AST DAG + Ruff + Functional Runtime + Visual Layout + Monty + optional Ty)."""
+        """Run the unified deterministic verification gate on a Marimo 0.26+ notebook.
+
+        When ``recording_dir`` is omitted and ``auto_detect_recording=True``, a sibling
+        ``recording/recording.json`` directory alongside ``notebook_path`` is automatically
+        picked up so scenario acceptance checks and SHA-256 recording digests are verified.
+        """
+        effective_recording = _resolve_recording_dir(
+            notebook_path,
+            recording_dir,
+            auto_detect=auto_detect_recording,
+        )
         checks: list[GateCheckResult] = [
             self.run_marimo_check(notebook_path),
             self.run_ruff_check(notebook_path),
         ]
-
-        if run_runtime or run_visual:
-            precomputed = _execute_marimo_notebook_in_process(notebook_path)
-            if run_runtime:
-                checks.append(self.run_functional_runtime_check(notebook_path, _precomputed_run=precomputed))
-            if run_visual:
-                checks.append(self.run_visual_layout_check(notebook_path, _precomputed_run=precomputed))
-
+        if run_session:
+            checks.append(self.run_marimo_session_execution(notebook_path))
         if run_ty:
             checks.append(self.run_ty_check(notebook_path))
+        if run_mak:
+            checks.append(self.run_mak_verifier(notebook_path, require_installed=True))
 
         monty_results: list[MontyExecutionResult] = []
-        if monty_assertions:
-            monty_diags: list[str] = []
-            for snippet in monty_assertions:
-                m_res = self.monty.run_snippet(snippet)
-                monty_results.append(m_res)
-                if not m_res.succeeded:
-                    monty_diags.append(f"{m_res.error_type}: {m_res.error_message}")
-            checks.append(
-                self._attach_remedies(
-                    GateCheckResult(
-                        stage=FailureStage.MONTY_SANDBOX,
-                        passed=len(monty_diags) == 0,
-                        command_or_target="pydantic-monty assertions",
-                        diagnostics=monty_diags,
-                    ),
-                    library="pydantic-monty",
-                )
-            )
+        oracle_check, oracle_monty = self.run_numeric_oracle(
+            notebook_path,
+            acceptance_checks=acceptance_checks,
+            recording_dir=effective_recording,
+        )
+        if not oracle_check.skipped or acceptance_checks:
+            checks.append(oracle_check)
+            monty_results.extend(oracle_monty)
 
-        all_ok = all(c.passed for c in checks)
+        if monty_assertions:
+            monty_check, extra_monty = self.run_monty_assertions(monty_assertions)
+            checks.append(monty_check)
+            monty_results.extend(extra_monty)
+
+        if effective_recording is not None:
+            checks.append(self.run_recording_verify(effective_recording))
+
         return VerificationSuiteReport(
             target_path=str(notebook_path),
-            all_passed=all_ok,
+            all_passed=all(c.passed for c in checks),
             checks=checks,
             monty_results=monty_results,
         )
-

@@ -148,10 +148,10 @@ def _profile_and_persist_dataframe(
         uncertainty=UncertaintyProfile(
             extraction_confidence=1.0,
             data_completeness=overall_completeness,
-            validation_pass_rate=1.0,
+            validation_pass_rate=None,
             epistemic_uncertainty_pct=round((1.0 - overall_completeness) * 10.0, 2),
             caveats=caveats,
-            trust_grade=TrustGrade.A_VERIFIED if overall_completeness >= 0.95 else TrustGrade.B_HIGH,
+            trust_grade=TrustGrade.B_HIGH if overall_completeness >= 0.95 else TrustGrade.C_MODERATE,
         ),
         metadata={"parquet_path": parquet_file.as_posix(), "numeric_summary": numeric_summary},
     )

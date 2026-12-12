@@ -14,6 +14,7 @@ from typer.testing import CliRunner
 
 from nouc_studio import bootstrap
 from nouc_studio.bootstrap import (
+    AGENTS_FILES,
     BACKUP_DIRECTORY,
     COPILOT_FILES,
     MANIFEST_PATH,
@@ -281,7 +282,7 @@ def test_cli_reports_consumer_paths_and_nonzero_conflict(
     runner = CliRunner()
     result = runner.invoke(app, ["init", str(tmp_path), "--agent", "copilot"])
     assert result.exit_code == 0, result.output
-    assert "Nouc Studio Copilot agent" in result.output
+    assert "copilot project setup" in result.output
     assert "<your source paths>" in result.output
     assert "nouc-studio[verify]" in result.output
     (tmp_path / "AGENTS.md").write_text("private text must not be logged")
@@ -289,6 +290,16 @@ def test_cli_reports_consumer_paths_and_nonzero_conflict(
     assert result.exit_code == 1
     assert "Existing user files differ" in result.output
     assert "private text" not in result.output
+
+
+def test_agents_mode_installs_only_universal_instructions_and_skills(
+    tmp_path: Path, assets: dict[str, bytes],
+) -> None:
+    root = tmp_path / "agents-only"
+    result = initialize_project(root, agent="agents")
+    assert result.backup_dir is None
+    assert set(snapshot(root)) == {*AGENTS_FILES, MANIFEST_PATH}
+    assert not (root / ".github").exists()
 
 
 def test_unknown_agent_does_not_create_target(tmp_path: Path, assets: dict[str, bytes]) -> None:
