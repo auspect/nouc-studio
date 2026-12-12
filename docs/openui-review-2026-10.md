@@ -1,9 +1,12 @@
 # OpenUI and the next architecture step
 
-**Reviewed: 2026-10-23.** This is an engineering assessment of the checked-out
-Nouc implementation and the upstream sources linked below. Proposed changes are
-not implemented features. No OpenUI runtime has been installed or benchmarked
-inside Nouc for this review.
+**Reviewed: 2026-10-23** *(historical review — superseded in part by the
+[December 2026 Marimo-first redesign](redesign-2026-12.md); retired source paths
+below are preserved as code spans alongside current links where applicable)*.
+This is an engineering assessment of the checked-out Nouc implementation at that
+date and the upstream sources linked below. Proposed changes are not implemented
+features. No OpenUI runtime has been installed or benchmarked inside Nouc for
+this review.
 
 ## Recommendation
 
@@ -110,15 +113,15 @@ backend. Review every newly registered action as an additional capability.
 
 | Priority | Finding in current code | Proposed change and acceptance condition |
 | --- | --- | --- |
-| P0 | The [builder](../src/nouc_studio/agents/specialists.py) copies global and local memory into the bundle | Default exports to reviewed rules only; a canary secret in either memory tier must never reach public artifacts |
-| P0 | [QueryChat](../src/nouc_studio/studio/querychat_engine.py) and the [generated SQL cell](../src/nouc_studio/studio/generator.py) use different keyword filters | Use one bounded executor with table/function permissions, disabled external access and host isolation; test both paths against local-file reads and multiple statements |
+| P0 | The retired builder (`src/nouc_studio/agents/specialists.py`, replaced by [pipeline/runner.py](../src/nouc_studio/pipeline/runner.py)) copies global and local memory into the bundle | Default exports to reviewed rules only; a canary secret in either memory tier must never reach public artifacts |
+| P0 | Retired QueryChat (`src/nouc_studio/studio/querychat_engine.py`) and generated SQL cell (`src/nouc_studio/studio/generator.py`, replaced by [query/executor.py](../src/nouc_studio/query/executor.py)) use different keyword filters | Use one bounded executor with table/function permissions, disabled external access and host isolation; test both paths against local-file reads and multiple statements |
 | Resolved in this work | The [build CLI](../src/nouc_studio/cli.py) previously printed “Deliverable Ready” despite failed report fields | Notebook, view, QA and explanation failures now return nonzero; regression tests inject each failed gate. Browser acceptance remains separate. |
-| P1 | The [planner](../src/nouc_studio/agents/specialists.py) relies on column order and name heuristics; empty ingestion can create synthetic data | Add explicit metric definitions, units and population rules; require a named demo mode for fallback data; compare against independently calculated fixtures |
+| P1 | The retired planner (`src/nouc_studio/agents/specialists.py`, replaced by [pipeline/planner.py](../src/nouc_studio/pipeline/planner.py)) relies on column order and name heuristics; empty ingestion can create synthetic data | Add explicit metric definitions, units and population rules; require a named demo mode for fallback data; compare against independently calculated fixtures |
 | P1 | [Uncertainty](../src/nouc_studio/graph/uncertainty.py) uses configured penalties and quadrature; a legacy field says `confidence_interval_95` | Introduce an explicit method and unknown state; test correlated sources, missing validation and stale dependencies; migrate the serialized field compatibly |
-| P1 | [Explanation audits](../src/nouc_studio/verification/deepeval_auditor.py) check textual mentions and heuristic scores | Separate disclosure checks from correctness checks; test wrong values, wrong denominators and unsupported claims against independent expected outcomes |
-| P1 | [Scenario cards](../src/nouc_studio/studio/generator.py) scale row counts, omit per-metric caveats and can fall back to a 98% badge; audit keeps baseline values | Bind every displayed scenario value to the same result revision and trace; retain warnings; test count invariance and missing confidence explicitly |
-| P1 | [Bundled memory seeds](../src/nouc_studio/memory/store.py) are marked verified at creation and include version-sensitive advice | Attach library versions and verification receipts; revalidate a rule before promoting a fix; distinguish seed guidance from observed failures |
-| P1 | The [generator](../src/nouc_studio/studio/generator.py) combines notebook logic, HTML, scripts and styling in a large source template | Extract cohesive templates/components incrementally; retain the same domain fixtures and browser workflows across the change |
+| P1 | Explanation audits (formerly `src/nouc_studio/verification/deepeval_auditor.py`, now [verification/disclosure.py](../src/nouc_studio/verification/disclosure.py)) check textual mentions and heuristic scores | Separate disclosure checks from correctness checks; test wrong values, wrong denominators and unsupported claims against independent expected outcomes |
+| P1 | Retired scenario cards (`src/nouc_studio/studio/generator.py`, replaced by [notebook/generator.py](../src/nouc_studio/notebook/generator.py)) scale row counts, omit per-metric caveats and can fall back to a 98% badge; audit keeps baseline values | Bind every displayed scenario value to the same result revision and trace; retain warnings; test count invariance and missing confidence explicitly |
+| P1 | Retired bundled memory seeds (`src/nouc_studio/memory/store.py`, removed in Dec 2026) are marked verified at creation and include version-sensitive advice | Attach library versions and verification receipts; revalidate a rule before promoting a fix; distinguish seed guidance from observed failures |
+| P1 | The retired generator (`src/nouc_studio/studio/generator.py`, replaced by [notebook/generator.py](../src/nouc_studio/notebook/generator.py)) combines notebook logic, HTML, scripts and styling in a large source template | Extract cohesive templates/components incrementally; retain the same domain fixtures and browser workflows across the change |
 | P2 | Five sequential stages are described as multi-agent orchestration; the optional LLM adds one assumption and swallows errors | Name current execution plainly; report enrichment failures; add autonomous planning only if it improves task success over the deterministic baseline |
 
 DuckDB explicitly treats untrusted SQL as executable code and describes

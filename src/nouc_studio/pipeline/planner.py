@@ -1,4 +1,4 @@
-"""Deterministic metric planning with explicit additivity and optional LLM enrichment."""
+"""Deterministic metric planning with unified additivity/count rules and optional LLM enrichment."""
 
 from __future__ import annotations
 
@@ -7,14 +7,60 @@ import re
 from pathlib import Path
 from typing import Annotated, Any
 
+import polars as pl
 from pydantic import BaseModel, Field, StringConstraints
 
 from nouc_studio.ingestion.pipeline import IngestionManifest
+from nouc_studio.ingestion.tabular import TabularArtifact
 
 _ACRONYMS = {
     "arr", "mrr", "usd", "eur", "pct", "cac", "ltv", "ndr", "sla", "gpu", "llm",
     "kv", "pfs", "orr", "ctdna", "ir", "ae", "roi", "ebitda", "cogs", "id", "qa", "ms",
 }
+
+NON_ADDITIVE_TOKENS = frozenset({
+    "pct", "percent", "percentage", "rate", "ratio", "share", "bps",
+    "latency", "duration", "elapsed", "ms", "seconds", "secs", "minutes",
+    "hours", "days", "months", "years", "per", "price", "avg", "average",
+    "mean", "median", "weight", "score", "index", "confidence", "margin",
+})
+
+COUNT_TOKENS = frozenset({
+    "count", "cnt", "num", "nbr", "qty", "quantity", "rows", "records",
+    "items", "units", "customers", "customer", "clients", "client",
+    "users", "user", "accounts", "account", "orders", "order",
+    "transactions", "tx", "tickets", "ticket", "requests", "request",
+    "headcount", "employees", "employee", "staff", "seats", "seat",
+    "patients", "patient", "enrolled", "enrollments", "cohort", "cohorts",
+    "logos", "logo", "visits", "visit", "sessions", "session",
+    "clicks", "click", "events", "event", "leads", "deals", "members",
+    "subscribers", "instances", "nodes", "pods", "gpus", "cpus", "cores",
+    "tokens", "calls", "queries", "errors", "failures", "incidents",
+    "bugs", "issues", "cases", "samples", "subjects", "people", "persons",
+    "sections",
+})
+
+CONTINUOUS_MAGNITUDE_TOKENS = frozenset({
+    "revenue", "cost", "costs", "spend", "spending", "sales", "amount",
+    "budget", "profit", "income", "arr", "mrr", "usd", "eur", "gbp",
+    "cogs", "opex", "capex", "expense", "expenses", "ebitda", "gmv",
+    "value", "balance", "fee", "fees", "salary", "payroll", "savings",
+    "gross", "net", "bytes", "kb", "mb", "gb", "tb", "kwh", "mw", "kg",
+})
+
+_MONTY_RAW_VALUES_MAX_ROWS = 10_000
+
+
+def _column_tokens(col_name: str) -> set[str]:
+    return set(re.findall(r"[a-z0-9]+", col_name.lower()))
+
+
+def is_integer_dtype(dtype: str | None) -> bool:
+    """Return True if a Polars dtype string represents an integer type."""
+    if not dtype:
+        return False
+    low = dtype.lower()
+    return low.startswith(("int", "uint"))
 
 
 def humanize_identifier(raw: str) -> str:
@@ -40,13 +86,55 @@ def humanize_identifier(raw: str) -> str:
     return f"{' '.join(formatted)} {suffix_unit}".strip()
 
 
-def infer_unit(col_name: str, aggregation: str) -> str:
+def is_non_additive_measure(col_name: str) -> bool:
+    """Conservatively detect measures whose row values must not be summed or percentage-scaled."""
+    tokens = _column_tokens(col_name)
+    return bool(tokens & NON_ADDITIVE_TOKENS) or any(re.fullmatch(r"p\d{2,3}", token) for token in tokens)
+
+
+def is_count_measure(col_name: str, dtype: str | None = None) -> bool:
+    """Detect discrete count columns that must never be scaled by percentage scenario shocks.
+
+    Counts include both explicit entity-count names (``customers``, ``orders``,
+    ``headcount``, ``enrolled_patients``, ``monthly_requests_k``, etc.) and
+    unrecognized integer columns that do not carry a monetary/continuous
+    magnitude name.
+    """
+    if is_non_additive_measure(col_name):
+        return False
+    tokens = _column_tokens(col_name)
+    if tokens & COUNT_TOKENS:
+        return True
+    return is_integer_dtype(dtype) and not (tokens & CONTINUOUS_MAGNITUDE_TOKENS)
+
+
+def is_scalable_column(col_name: str, dtype: str | None = None) -> bool:
+    """Single source of truth for whether a column may scale under a percentage scenario shock.
+
+    Non-additive measures (rates, ratios, latencies, prices, weights) and counts
+    (discrete entities or unrecognized integer columns) are never scaled.
+    """
+    return (not is_non_additive_measure(col_name)) and (not is_count_measure(col_name, dtype))
+
+
+def scalable_columns_for_table(tbl: TabularArtifact) -> list[str]:
+    """Return the exact list of columns on ``tbl`` permitted to scale under scenario shocks."""
+    return [
+        col_name
+        for col_name in tbl.numeric_summary
+        if is_scalable_column(col_name, tbl.dtypes.get(col_name))
+    ]
+
+
+def infer_unit(col_name: str, aggregation: str, dtype: str | None = None) -> str:
+    """Infer an honest unit from column metadata, or ``''`` when no real unit is known."""
+    _ = aggregation
     low = col_name.lower()
     if low.endswith("_usd") or "usd" in low:
         return "USD"
     if low.endswith("_eur") or "eur" in low:
         return "EUR"
-    if low.endswith("_pct") or "pct" in low or "rate" in low or "margin" in low or "Share" in col_name:
+    if low.endswith("_pct") or "pct" in low or "rate" in low or "margin" in low or "share" in low:
         return "%"
     if low.endswith("_ms") or "latency" in low:
         return "ms"
@@ -54,21 +142,9 @@ def infer_unit(col_name: str, aggregation: str) -> str:
         return "months"
     if low.endswith("_days") or "days" in low:
         return "days"
-    if "count" in low or "patients" in low or "logos" in low:
+    if is_count_measure(col_name, dtype):
         return "count"
-    return "avg" if aggregation == "mean" else "total"
-
-
-def is_non_additive_measure(col_name: str) -> bool:
-    """Conservatively detect measures whose row values should not be summed."""
-    tokens = set(re.findall(r"[a-z0-9]+", col_name.lower()))
-    non_additive_tokens = {
-        "pct", "percent", "percentage", "rate", "ratio", "share", "bps",
-        "latency", "duration", "elapsed", "ms", "seconds", "secs", "minutes",
-        "hours", "days", "months", "years", "per", "price", "avg", "average",
-        "mean", "median",
-    }
-    return bool(tokens & non_additive_tokens) or any(re.fullmatch(r"p\d{2,3}", token) for token in tokens)
+    return ""
 
 
 class EpistemicAssumption(BaseModel):
@@ -86,9 +162,13 @@ class MetricSpec(BaseModel):
     column_name: str
     aggregation: str = Field(description="sum, mean, max, min, count, or ratio")
     unit: str = ""
+    is_count: bool = Field(
+        default=False,
+        description="True when this metric represents a discrete count (never scaled under percentage shocks).",
+    )
     scalable: bool = Field(
         default=False,
-        description="Whether a percentage scenario shock meaningfully scales this metric (False for counts).",
+        description="Whether a percentage scenario shock meaningfully scales this metric (False for counts & non-additive measures).",
     )
     exploratory: bool = Field(
         default=True,
@@ -102,6 +182,19 @@ class MetricSpec(BaseModel):
     epistemic_uncertainty_pct: float | None = 1.5
 
 
+def _load_non_null_values(parquet_path: str, col_name: str, row_count: int) -> list[float] | None:
+    """Load raw numeric values for real Monty execution when the table fits within sandbox bounds."""
+    if row_count <= 0 or row_count > _MONTY_RAW_VALUES_MAX_ROWS:
+        return None
+    pq = Path(parquet_path)
+    if not pq.is_file():
+        return None
+    series = pl.read_parquet(pq, columns=[col_name])[col_name].drop_nulls()
+    if series.len() == 0:
+        return None
+    return [float(v) for v in series.to_list()]
+
+
 def plan_exploratory_metrics(
     *,
     user_need: str,
@@ -110,9 +203,11 @@ def plan_exploratory_metrics(
 ) -> tuple[list[MetricSpec], list[str]]:
     """Plan conservative exploratory summaries without inventing business formulas.
 
-    Returns ``(metric_specs, warnings)``. Optional LLM enrichment requires the
-    ``llm`` extra and surfaces any failure as an explicit warning rather than
-    silently swallowing exceptions.
+    Returns ``(metric_specs, warnings)``. Primary numeric summaries appear before
+    table record counts so hero displays highlight analytical metrics rather than
+    dataset metadata. Optional LLM enrichment requires the ``llm`` extra and
+    surfaces any failure as an explicit warning rather than silently swallowing
+    exceptions.
     """
     specs: list[MetricSpec] = []
     warnings: list[str] = []
@@ -125,6 +220,78 @@ def plan_exploratory_metrics(
             continue
         t_id = tbl.table_id
         human_tbl = humanize_identifier(t_id)
+
+        for col_name, stats in list(tbl.numeric_summary.items())[:3]:
+            safe_col = re.sub(r"[^a-zA-Z0-9_]+", "_", col_name.lower()).strip("_")
+            human_col = humanize_identifier(col_name)
+            latex_col = re.sub(r"[^a-zA-Z0-9 ]+", " ", human_col).strip()
+            col_dtype = tbl.dtypes.get(col_name)
+            col_null_ratio = tbl.null_ratios.get(col_name, 0.0)
+            base_unc = round(1.5 + col_null_ratio * 25.0, 2)
+            non_additive = is_non_additive_measure(col_name)
+            count_col = is_count_measure(col_name, col_dtype)
+            col_scalable = is_scalable_column(col_name, col_dtype)
+            raw_values = _load_non_null_values(tbl.parquet_path, col_name, tbl.row_count)
+
+            if not non_additive:
+                if raw_values is not None:
+                    sum_expr = "round(sum(values), 4)"
+                    sum_inputs: dict[str, Any] = {"values": raw_values}
+                else:
+                    sum_expr = "round(col_sum, 4)"
+                    sum_inputs = {"col_sum": stats["sum"]}
+
+                specs.append(
+                    MetricSpec(
+                        metric_id=f"metric_{t_id}_sum_{safe_col}",
+                        label=f"Total {human_col} — {human_tbl}",
+                        table_id=t_id,
+                        column_name=col_name,
+                        aggregation="sum",
+                        unit=infer_unit(col_name, "sum", col_dtype),
+                        is_count=count_col,
+                        scalable=col_scalable,
+                        formula_latex=rf"\Sigma_{{\text{{{latex_col}}}}} = \sum_{{i=1}}^{{N}} x_{{i,\text{{{latex_col}}}}}",
+                        polars_code=f"{t_id}[{col_name!r}].drop_nulls().sum()",
+                        monty_expression=sum_expr,
+                        monty_inputs=sum_inputs,
+                        assumptions=[
+                            f"Null values ({col_null_ratio * 100:.1f}%) in '{col_name}' contribute zero to the aggregate total.",
+                            f"Objective context: {user_need[:100]}",
+                        ],
+                        epistemic_uncertainty_pct=base_unc,
+                    )
+                )
+
+            if raw_values is not None:
+                mean_expr = "round(sum(values) / len(values), 4)"
+                mean_inputs: dict[str, Any] = {"values": raw_values}
+            else:
+                mean_expr = "round(col_mean, 4)"
+                mean_inputs = {"col_mean": stats["mean"]}
+
+            specs.append(
+                MetricSpec(
+                    metric_id=f"metric_{t_id}_mean_{safe_col}",
+                    label=f"Descriptive Mean {human_col} — {human_tbl}",
+                    table_id=t_id,
+                    column_name=col_name,
+                    aggregation="mean",
+                    unit=infer_unit(col_name, "mean", col_dtype),
+                    is_count=count_col,
+                    scalable=col_scalable,
+                    formula_latex=rf"\mu_{{\text{{{latex_col}}}}} = \frac{{1}}{{N}} \sum_{{i=1}}^{{N}} x_{{i,\text{{{latex_col}}}}}",
+                    polars_code=f"{t_id}[{col_name!r}].drop_nulls().mean()",
+                    monty_expression=mean_expr,
+                    monty_inputs=mean_inputs,
+                    assumptions=[
+                        f"Unweighted arithmetic mean of non-null source rows; missing values ({col_null_ratio * 100:.1f}%) are excluded.",
+                        "Descriptive summary only; not a pooled percentile, weighted portfolio rate, or inferred business KPI.",
+                    ],
+                    epistemic_uncertainty_pct=round(base_unc + 1.0, 2),
+                )
+            )
+
         specs.append(
             MetricSpec(
                 metric_id=f"metric_{t_id}_row_count",
@@ -133,6 +300,7 @@ def plan_exploratory_metrics(
                 column_name="*",
                 aggregation="count",
                 unit="rows",
+                is_count=True,
                 scalable=False,
                 formula_latex=r"N_{\text{rows}} = \sum_{i=1}^{N} 1",
                 polars_code=f"{t_id}.height",
@@ -145,55 +313,6 @@ def plan_exploratory_metrics(
             )
         )
 
-        for col_name, stats in list(tbl.numeric_summary.items())[:3]:
-            safe_col = re.sub(r"[^a-zA-Z0-9_]+", "_", col_name.lower()).strip("_")
-            human_col = humanize_identifier(col_name)
-            latex_col = re.sub(r"[^a-zA-Z0-9 ]+", " ", human_col).strip()
-            col_null_ratio = tbl.null_ratios.get(col_name, 0.0)
-            base_unc = round(1.5 + col_null_ratio * 25.0, 2)
-
-            if not is_non_additive_measure(col_name):
-                specs.append(
-                    MetricSpec(
-                        metric_id=f"metric_{t_id}_sum_{safe_col}",
-                        label=f"Total {human_col} — {human_tbl}",
-                        table_id=t_id,
-                        column_name=col_name,
-                        aggregation="sum",
-                        unit=infer_unit(col_name, "sum"),
-                        scalable=True,
-                        formula_latex=rf"\Sigma_{{\text{{{latex_col}}}}} = \sum_{{i=1}}^{{N}} x_{{i,\text{{{latex_col}}}}}",
-                        polars_code=f"{t_id}[{col_name!r}].drop_nulls().sum()",
-                        monty_expression="round(col_sum, 4)",
-                        monty_inputs={"col_sum": stats["sum"]},
-                        assumptions=[
-                            f"Null values ({col_null_ratio * 100:.1f}%) in '{col_name}' contribute zero to the aggregate total.",
-                            f"Objective context: {user_need[:100]}",
-                        ],
-                        epistemic_uncertainty_pct=base_unc,
-                    )
-                )
-            specs.append(
-                MetricSpec(
-                    metric_id=f"metric_{t_id}_mean_{safe_col}",
-                    label=f"Descriptive Mean {human_col} — {human_tbl}",
-                    table_id=t_id,
-                    column_name=col_name,
-                    aggregation="mean",
-                    unit=infer_unit(col_name, "mean"),
-                    scalable=not is_non_additive_measure(col_name),
-                    formula_latex=rf"\mu_{{\text{{{latex_col}}}}} = \frac{{1}}{{N}} \sum_{{i=1}}^{{N}} x_{{i,\text{{{latex_col}}}}}",
-                    polars_code=f"{t_id}[{col_name!r}].drop_nulls().mean()",
-                    monty_expression="round(col_mean, 4)",
-                    monty_inputs={"col_mean": stats["mean"]},
-                    assumptions=[
-                        f"Unweighted arithmetic mean of non-null source rows; missing values ({col_null_ratio * 100:.1f}%) are excluded.",
-                        "Descriptive summary only; not a pooled percentile, weighted portfolio rate, or inferred business KPI.",
-                    ],
-                    epistemic_uncertainty_pct=round(base_unc + 1.0, 2),
-                )
-            )
-
     if manifest.document_artifacts:
         total_chunks = sum(len(d.chunks) for d in manifest.document_artifacts)
         first_doc = manifest.document_artifacts[0]
@@ -205,6 +324,7 @@ def plan_exploratory_metrics(
                 column_name="chunks",
                 aggregation="count",
                 unit="sections",
+                is_count=True,
                 scalable=False,
                 formula_latex=r"N_{\text{chunks}} = \sum_{d \in D} |C_d|",
                 polars_code="sum(len(d.chunks) for d in document_artifacts)",

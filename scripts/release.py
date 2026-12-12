@@ -34,7 +34,8 @@ COPILOT_RESOURCE_FILES = (
     ".github/agents/nouc-studio.agent.md",
     "skills/nouc-lineage-analysis/SKILL.md",
     "skills/nouc-marimo-export/SKILL.md",
-    "skills/nouc-optional-studio/SKILL.md",
+    "skills/nouc-ux-design/SKILL.md",
+    "skills/nouc-workflow-adaptation/SKILL.md",
 )
 WHEEL_BOOTSTRAP_PREFIX = "nouc_studio/_bootstrap/"
 FORBIDDEN_ARCHIVE_PARTS = {

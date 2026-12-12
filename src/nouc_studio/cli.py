@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
+import importlib.metadata
 import os
 import subprocess
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, cast
 
 import typer
 from rich.console import Console
@@ -18,14 +18,30 @@ from nouc_studio.export.recorder import (
     record_notebook_states,
     verify_recording,
 )
+from nouc_studio.friction import (
+    DEFAULT_AGENTS_LINE_BUDGET,
+    AdaptationLayer,
+    AdaptationStatus,
+    FrictionCause,
+    FrictionKind,
+    FrictionOrigin,
+    audit_instruction_files,
+    log_friction_event,
+    record_adaptation,
+    summarize_friction,
+)
 from nouc_studio.notebook.runner import (
     NotebookLaunchError,
     export_static_html,
     marimo_server_command,
 )
 from nouc_studio.pipeline.runner import AnalysisPipeline, EmptyIngestionError
-from nouc_studio.studio_adapter import check_studio_availability, prepare_optional_studio
-from nouc_studio.verification.gate import VerificationGate
+from nouc_studio.verification.browser import (
+    DEFAULT_VIEWPORTS,
+    load_browser_scenario,
+    run_browser_check,
+)
+from nouc_studio.verification.gate import VerificationGate, load_acceptance_checks
 from nouc_studio.verification.introspection import verify_live_python_symbol
 
 app = typer.Typer(
@@ -33,6 +49,12 @@ app = typer.Typer(
     help="Nouc Studio: Auditable analysis & evidence compiler on Marimo 0.26+ with marimo-export.",
     no_args_is_help=True,
 )
+friction_app = typer.Typer(
+    name="friction",
+    help="Project-local workflow friction journal and instruction adaptation loop (untracked in Git).",
+    no_args_is_help=True,
+)
+app.add_typer(friction_app, name="friction")
 console = Console()
 
 
@@ -101,7 +123,11 @@ def build_command(
         bool, typer.Option("--offline-html", help="With --export, render a zero-CDN file:// interactive HTML report.")
     ] = False,
     run_ty: Annotated[bool, typer.Option("--ty", help="Include ty typecheck in verification.")] = False,
-    run_mak: Annotated[bool, typer.Option("--mak", help="Run external `mak verifier` when available.")] = False,
+    run_mak: Annotated[bool, typer.Option("--mak", help="Require external `mak verifier` on PATH (fails if absent).")] = False,
+    checks: Annotated[
+        Path | None,
+        typer.Option("--checks", help="JSON file of independently computed AcceptanceCheck expectations."),
+    ] = None,
     allow_demo_fallback: Annotated[
         bool, typer.Option("--allow-demo-fallback", help="Explicitly allow synthetic fallback data if inputs are empty.")
     ] = False,
@@ -126,6 +152,7 @@ def build_command(
                 input_paths=inputs,
                 output_dir=output_dir,
                 app_title=title,
+                acceptance_checks=checks,
                 allow_demo_fallback=allow_demo_fallback,
                 run_ty=run_ty,
                 run_mak=run_mak,
@@ -133,7 +160,7 @@ def build_command(
                 render_offline_html=offline_html,
                 on_stage=lambda stage_id, label: status.update(f"[cyan]{stage_id}[/cyan]: {label}"),
             )
-    except (EmptyIngestionError, RuntimeError, ValueError) as exc:
+    except (EmptyIngestionError, RuntimeError, ValueError, OSError) as exc:
         console.print(f"Build stopped: {exc}", markup=False)
         raise typer.Exit(code=1) from exc
 
@@ -285,14 +312,25 @@ def export_command(
 def verify_command(
     notebook: Annotated[Path, typer.Argument(help="Path to the Marimo notebook (.py) to verify.")],
     run_ty: Annotated[bool, typer.Option("--ty", help="Run ty typecheck.")] = False,
-    run_mak: Annotated[bool, typer.Option("--mak", help="Run external `mak verifier` when on PATH.")] = False,
+    run_mak: Annotated[bool, typer.Option("--mak", help="Require external `mak verifier` on PATH (fails if absent).")] = False,
+    checks: Annotated[
+        Path | None,
+        typer.Option("--checks", help="JSON file of independently computed AcceptanceCheck expectations."),
+    ] = None,
     recording: Annotated[Path | None, typer.Option("--recording", help="Also verify a marimo-export recording directory.")] = None,
 ) -> None:
-    """Run deterministic checks: marimo check --strict, isolated marimo export session, ruff, optional ty/mak/recording."""
+    """Run deterministic checks: marimo check --strict, session, ruff, numeric oracle, optional ty/mak/recording."""
     cfg = NoucConfig()
     gate = VerificationGate(cwd=cfg.project_root, monty_timeout_secs=cfg.monty_timeout_ms / 1000.0)
+    try:
+        loaded_checks = load_acceptance_checks(checks) if checks is not None else None
+    except (OSError, ValueError) as exc:
+        console.print(f"Invalid --checks file: {exc}", markup=False)
+        raise typer.Exit(code=1) from exc
+
     report = gate.verify_notebook(
         notebook,
+        acceptance_checks=loaded_checks,
         run_ty=run_ty,
         run_session=True,
         run_mak=run_mak,
@@ -309,6 +347,72 @@ def verify_command(
         tbl.add_row(chk.stage.value, status, f"{chk.duration_ms:.1f}", detail)
     console.print(tbl)
     if not report.all_passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("check-browser")
+def check_browser_command(
+    notebook: Annotated[Path, typer.Argument(help="Path to the Marimo 0.26+ notebook (.py) to exercise in headless Chromium.")],
+    scenario: Annotated[
+        Path | None,
+        typer.Option("--scenario", help="Optional JSON file of BrowserScenarioStep actions."),
+    ] = None,
+    offline_html: Annotated[
+        Path | None,
+        typer.Option("--offline-html", help="Optional offline HTML report to verify under file:// with network blocked."),
+    ] = None,
+    expect_baseline: Annotated[
+        str | None,
+        typer.Option("--expect-baseline", help="Substring expected on initial baseline overview."),
+    ] = None,
+    expect_shocked: Annotated[
+        str | None,
+        typer.Option("--expect-shocked", help="Substring expected after +10% slider adjustment."),
+    ] = None,
+    expect_invariant: Annotated[
+        str | None,
+        typer.Option("--expect-invariant", help="Substring expected to stay unchanged after scenario shock."),
+    ] = None,
+    as_json: Annotated[bool, typer.Option("--json", help="Print the full structured report as JSON.")] = False,
+) -> None:
+    """Exercise the running Marimo app in headless Chromium (1440x900 & 1280x800, element-level overflow check)."""
+    try:
+        steps = load_browser_scenario(scenario) if scenario is not None else None
+        report = run_browser_check(
+            notebook,
+            viewports=DEFAULT_VIEWPORTS,
+            scenario=steps,
+            offline_html=offline_html,
+            expected_baseline_text=expect_baseline,
+            expected_shocked_text=expect_shocked,
+            expected_invariant_text=expect_invariant,
+        )
+    except (RuntimeError, ValueError, OSError, TimeoutError) as exc:
+        console.print(f"Browser check failed to run: {exc}", markup=False)
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        tbl = Table(title=f"Desktop Browser Verification ({', '.join(report.viewports_checked)})")
+        tbl.add_column("Check", style="cyan")
+        tbl.add_column("Status")
+        tbl.add_column("Detail")
+        for outcome in report.step_outcomes:
+            tbl.add_row(outcome.step, "[green]PASS[/green]" if outcome.passed else "[red]FAIL[/red]", outcome.detail)
+        console.print(tbl)
+        for issue in report.overflow_issues[:10]:
+            console.print(
+                f"Overflow [{issue.viewport} / {issue.context}] <{issue.tag}> "
+                f"right={issue.right}px > viewport={issue.viewport_width}px ({issue.text!r})",
+                markup=False,
+            )
+        for err in report.console_errors[:5]:
+            console.print(f"Console error: {err}", markup=False)
+        for err in report.page_errors[:5]:
+            console.print(f"Page error: {err}", markup=False)
+
+    if not report.passed:
         raise typer.Exit(code=1)
 
 
@@ -335,12 +439,18 @@ def ground_command(
         raise typer.Exit(code=1)
 
 
+def _dist_version(name: str) -> str:
+    try:
+        return importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        return "not installed"
+
+
 @app.command("models")
 def models_command() -> None:
-    """Inspect active runtime mode, optional [llm] config, and bundled agent files."""
+    """Inspect active runtime mode, optional [llm] config, and core Marimo versions."""
     cfg = NoucConfig()
     status = cfg.apply_llm_environment()
-    studio_status = check_studio_availability()
 
     tbl = Table(title="Nouc Studio Configuration")
     tbl.add_column("Setting", style="cyan")
@@ -348,41 +458,115 @@ def models_command() -> None:
     tbl.add_column("Notes", style="white")
     tbl.add_row("Runtime Mode", status["mode"], "Offline deterministic by default (NOUC_DEFAULT_LLM_MODEL)")
     tbl.add_row("Model ID", status["model"], "Optional [llm] extra required for non-offline models")
-    tbl.add_row("Marimo Version", studio_status.marimo_version or "unknown", "Core backend (>=0.26.1)")
-    tbl.add_row(
-        "Optional marimo-studio",
-        f"installed ({studio_status.studio_version})" if studio_status.installed else "not installed (optional)",
-        "Never required by core; decoupled from Marimo 0.26+",
-    )
+    tbl.add_row("Marimo Version", _dist_version("marimo"), "Core backend (>=0.26.1)")
+    tbl.add_row("marimo-export Version", _dist_version("marimo-export"), "Host Protocol v1 multi-state recordings (>=0.3.0)")
     console.print(tbl)
 
 
-@app.command("studio")
-def studio_command(
-    notebook: Annotated[Path, typer.Argument(help="Notebook path (default app.py).")] = Path("app.py"),
-    edit: Annotated[bool, typer.Option("--edit", help="Build development views and open editor.")] = False,
-    check: Annotated[bool, typer.Option("--check", help="Validate Studio views without starting a server.")] = False,
-    runtime_timeout: Annotated[float, typer.Option("--runtime-timeout", min=1)] = 60.0,
+@friction_app.command("log")
+def friction_log_command(
+    kind: Annotated[str, typer.Option("--kind", help="Event kind: 'irritant' or 'incident'.")],
+    pattern: Annotated[str, typer.Option("--pattern", help="Short lowercase kebab-case pattern key.")],
+    cause: Annotated[str, typer.Option("--cause", help="Root cause: environment, instruction, tooling, specification, execution.")],
+    origin: Annotated[str, typer.Option("--origin", help="Who surfaced it: user, agent, or review.")],
+    symptom: Annotated[str, typer.Option("--symptom", help="Observable failure or rework symptom.")],
+    cost: Annotated[str, typer.Option("--cost", help="Measured cost (e.g. '1 rework pass', 'clipped UI card').")],
+    evidence: Annotated[str, typer.Option("--evidence", help="Concrete file:line or command evidence.")] = "",
+    recurrence_of: Annotated[str | None, typer.Option("--recurrence-of", help="Prior event_id if this is a recurrence.")] = None,
+    project_dir: Annotated[Path, typer.Option("--project-dir", help="Project root directory.")] = Path("."),
 ) -> None:
-    """Optional `marimo-studio` adapter (never required; reports compatibility when not installed)."""
-    status = check_studio_availability()
-    if not status.installed:
-        console.print(status.guidance, markup=False)
-        raise typer.Exit(code=1)
+    """Record one observable irritant or external incident into the untracked local journal."""
     try:
-        results = asyncio.run(
-            prepare_optional_studio(notebook, edit=edit, check_runtime=check, runtime_timeout=runtime_timeout)
+        event = log_friction_event(
+            project_dir,
+            kind=cast(FrictionKind, kind),
+            pattern=pattern,
+            cause=cast(FrictionCause, cause),
+            origin=cast(FrictionOrigin, origin),
+            symptom=symptom,
+            cost=cost,
+            evidence=evidence,
+            recurrence_of=recurrence_of,
         )
-    except RuntimeError as exc:
-        console.print(f"Optional Studio stopped: {exc}", markup=False)
+    except ValueError as exc:
+        console.print(f"Friction log rejected: {exc}", markup=False)
         raise typer.Exit(code=1) from exc
-    for item in results:
-        console.print(f"View {item['view']} ({item['profile']}): ok={item['ok']} rev={item['revision'][:12]}", markup=False)
-    if check:
+    console.print(f"Recorded {event.kind} {event.event_id} (pattern={event.pattern}, cause={event.cause}).", markup=False)
+
+
+@friction_app.command("adapt")
+def friction_adapt_command(
+    event_id: Annotated[str, typer.Argument(help="Existing event_id (e.g. 2026-12-12-01).")],
+    layer: Annotated[str, typer.Option("--layer", help="Adaptation layer: none, skill, instruction, check, code.")],
+    status: Annotated[str, typer.Option("--status", help="Decision status: proposed, applied, or rejected.")],
+    summary: Annotated[str, typer.Option("--summary", help="One-sentence summary of the adaptation or refusal.")],
+    target_file: Annotated[str, typer.Option("--file", help="Modified or target file path.")] = "",
+    project_dir: Annotated[Path, typer.Option("--project-dir", help="Project root directory.")] = Path("."),
+) -> None:
+    """Record an adaptation decision (external incidents cannot modify instructions or skills)."""
+    try:
+        decision = record_adaptation(
+            project_dir,
+            event_id=event_id,
+            layer=cast(AdaptationLayer, layer),
+            status=cast(AdaptationStatus, status),
+            summary=summary,
+            target_file=target_file,
+        )
+    except ValueError as exc:
+        console.print(f"Adaptation rejected: {exc}", markup=False)
+        raise typer.Exit(code=1) from exc
+    console.print(
+        f"Recorded adaptation for {decision.event_id}: layer={decision.layer} status={decision.status}.",
+        markup=False,
+    )
+
+
+@friction_app.command("summary")
+def friction_summary_command(
+    project_dir: Annotated[Path, typer.Option("--project-dir", help="Project root directory.")] = Path("."),
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON summary.")] = False,
+) -> None:
+    """Summarize recurring irritants, patterns to promote to executable checks, and open/rejected proposals."""
+    summary = summarize_friction(project_dir)
+    if as_json:
+        typer.echo(summary.model_dump_json(indent=2))
         return
-    command = marimo_server_command(notebook, edit=edit)
-    proc = subprocess.run(command, check=False)
-    raise typer.Exit(code=proc.returncode)
+    tbl = Table(title="Workflow Friction Summary")
+    tbl.add_column("Metric", style="cyan")
+    tbl.add_column("Value")
+    tbl.add_row("Total Events", str(summary.total_events))
+    tbl.add_row("Irritants / Incidents", f"{summary.irritant_count} / {summary.incident_count}")
+    tbl.add_row("Recurring Patterns", ", ".join(f"{k} (x{v})" for k, v in summary.recurring_patterns.items()) or "None")
+    tbl.add_row("Promote to Executable Check", ", ".join(summary.promote_to_check) or "None")
+    tbl.add_row("Ineffective Adaptations", "; ".join(summary.ineffective_adaptations) or "None")
+    tbl.add_row("Open Proposals", str(len(summary.open_proposals)))
+    tbl.add_row("Rejected Proposals", str(len(summary.rejected_proposals)))
+    console.print(tbl)
+
+
+@friction_app.command("audit-instructions")
+def friction_audit_instructions_command(
+    project_dir: Annotated[Path, typer.Option("--project-dir", help="Project root directory.")] = Path("."),
+    max_lines: Annotated[int, typer.Option("--max-lines", min=20)] = DEFAULT_AGENTS_LINE_BUDGET,
+    as_json: Annotated[bool, typer.Option("--json", help="Print JSON report.")] = False,
+) -> None:
+    """Audit always-loaded instruction line counts against the bloat budget."""
+    report = audit_instruction_files(project_dir, max_always_loaded_lines=max_lines)
+    if as_json:
+        typer.echo(report.model_dump_json(indent=2))
+    else:
+        tbl = Table(title=f"Instruction Budget Audit (max {max_lines} lines per always-loaded file)")
+        tbl.add_column("File", style="cyan")
+        tbl.add_column("Lines", justify="right")
+        tbl.add_column("Always Loaded")
+        tbl.add_column("Status")
+        for item in report.files:
+            status = "[red]OVER BUDGET[/red]" if item.over_budget else "[green]OK[/green]"
+            tbl.add_row(item.path, str(item.lines), "yes" if item.always_loaded else "on-demand", status)
+        console.print(tbl)
+    if report.over_budget_files:
+        raise typer.Exit(code=1)
 
 
 if __name__ == "__main__":

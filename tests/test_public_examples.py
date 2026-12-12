@@ -121,3 +121,31 @@ def test_walkthrough_ignores_caller_dotenv_and_emits_no_memory_files(tmp_path: P
     assert not (output / "adaptive_memory_snapshot.json").exists()
     assert not (output / ".insights").exists()
     assert "invalid-test-model" not in (output / "pipeline_report.json").read_text(encoding="utf-8")
+
+
+def test_all_relative_markdown_links_resolve() -> None:
+    """Ensure every relative markdown link across README, docs, skills, and agent files resolves."""
+    import re
+
+    link_re = re.compile(r"\[[^\]]+\]\(([^)#]+)(?:#[^)]*)?\)")
+    md_files = [
+        ROOT / "README.md",
+        ROOT / "AGENTS.md",
+        ROOT / "CONTRIBUTING.md",
+        *sorted((ROOT / "docs").glob("*.md")),
+        *sorted((ROOT / "skills").glob("*/SKILL.md")),
+        *sorted((ROOT / "examples").glob("*.md")),
+        ROOT / ".github" / "copilot-instructions.md",
+        ROOT / ".github" / "agents" / "nouc-studio.agent.md",
+    ]
+    broken: list[str] = []
+    for md in md_files:
+        text = md.read_text(encoding="utf-8")
+        for match in link_re.finditer(text):
+            target = match.group(1).strip()
+            if not target or target.startswith(("http://", "https://", "mailto:", "file://")):
+                continue
+            resolved = (md.parent / target).resolve()
+            if not resolved.exists():
+                broken.append(f"{md.relative_to(ROOT).as_posix()} -> {target}")
+    assert broken == [], f"Broken relative markdown links: {broken}"

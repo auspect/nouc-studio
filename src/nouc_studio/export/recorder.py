@@ -187,6 +187,15 @@ def render_offline_html_from_recording(recording_dir: Path, output_html: Path) -
         state = rec.state(alias)
         summary = state.read("metrics_summary").json() if "metrics_summary" in state.read_names else {}
         trace = state.read("selected_trace").json() if "selected_trace" in state.read_names else {}
+        qa_rows: list[dict[str, Any]] = []
+        if "qa_table" in state.read_names:
+            qa_media = state.read("qa_table")
+            if qa_media.mimetype == "application/vnd.apache.arrow.stream":
+                qa_rows = pl.read_ipc_stream(io.BytesIO(qa_media.bytes)).to_dicts()
+            elif qa_media.mimetype == "application/json":
+                raw_qa = qa_media.json()
+                if isinstance(raw_qa, list):
+                    qa_rows = [item for item in raw_qa if isinstance(item, dict)]
         selected_attr = " selected" if alias == rec.default_state else ""
         hidden_attr = "" if alias == rec.default_state else " hidden"
         options_html.append(f'<option value="{escape(alias)}"{selected_attr}>{escape(alias)}</option>')
@@ -203,10 +212,11 @@ def render_offline_html_from_recording(recording_dir: Path, output_html: Path) -
             grade = escape(str(m.get("trust_grade", "C")))
             hrange = escape(str(m.get("heuristic_range_display", "Unknown")))
             src = escape(str(m.get("primary_source", "")))
+            unit = str(m.get("unit") or "")
             raw_caveats = m.get("caveats")
             caveats_items = raw_caveats if isinstance(raw_caveats, list) else []
             caveats = escape("; ".join(str(c) for c in caveats_items) or "None")
-            if len(cards_html) < 4:
+            if len(cards_html) < 3 and unit not in ("rows", "sections"):
                 cards_html.append(
                     f'<article class="card"><div class="card-head"><span>{label}</span>'
                     f'<span class="badge">Grade {grade}</span></div>'
@@ -218,17 +228,34 @@ def render_offline_html_from_recording(recording_dir: Path, output_html: Path) -
                 f"<td>{grade}</td><td>{src}</td><td>{caveats}</td></tr>"
             )
 
+        qa_html_rows = "".join(
+            f"<tr><td>{escape(str(r.get('Table', '')))}</td>"
+            f"<td>{escape(str(r.get('Steps', '')))}</td>"
+            f"<td>{escape(str(r.get('Mean Pass Rate', '')))}</td>"
+            f"<td>{escape(str(r.get('Failed Steps', 'None')))}</td>"
+            f"<td>{escape(str(r.get('Status', '')))}</td></tr>"
+            for r in qa_rows
+        )
+        qa_block = (
+            f'<details open><summary>Data quality checks ({len(qa_rows)} tables)</summary>'
+            f'<table><thead><tr><th>Table</th><th>Steps</th><th>Mean Pass Rate</th><th>Failed Steps</th><th>Status</th></tr></thead>'
+            f'<tbody>{qa_html_rows}</tbody></table></details>'
+            if qa_rows
+            else ""
+        )
+
         proof = escape(str(trace.get("natural_language_proof", ""))) if isinstance(trace, dict) else ""
         shock_val = summary.get("shock_pct", 0.0) if isinstance(summary, dict) else 0.0
         state_sections.append(
             f'<section data-state="{escape(alias)}"{hidden_attr}>'
             f'<p class="scenario-note">Recorded state: <strong>{escape(alias)}</strong> '
-            f'(scenario shock: <code>{shock_val:+.1f}%</code> — additive metrics only)</p>'
+            f'(scenario shock: <code>{shock_val:+.1f}%</code> — scalable continuous metrics only; counts and rates stay fixed)</p>'
             f'<div class="cards">{"".join(cards_html)}</div>'
             f'<table><thead><tr><th>Metric</th><th>Value</th><th>Heuristic range</th>'
             f'<th>Grade</th><th>Source</th><th>Caveats</th></tr></thead>'
             f'<tbody>{"".join(rows_html)}</tbody></table>'
-            f'<details><summary>Primary calculation proof (SHA-256 provenance)</summary>'
+            f'{qa_block}'
+            f'<details><summary>Selected calculation proof (SHA-256 provenance)</summary>'
             f'<pre>{proof}</pre></details></section>'
         )
 

@@ -9,6 +9,6 @@ Copilot-specific notes:
   questions.
 - Answer in the user's language; keep repository source code and documentation in
   English.
-- Deliver a verified Marimo 0.26+ notebook (plus `marimo-export` recording when
-  static distribution is needed). Only introduce `marimo-studio` when the user
-  explicitly requests multi-format Studio views (`skills/nouc-optional-studio/SKILL.md`).
+- Deliver a verified Marimo 0.26+ notebook (plus `marimo-export` recording and
+  offline HTML when static distribution is needed). Do not add `marimo-studio`
+  dependencies or views; `marimo-studio` is retired from this repository.

@@ -23,10 +23,11 @@ folders or historical tester material to create public examples.
 | Material | Why it needs review |
 | --- | --- |
 | `.env`, tokens, and provider URLs | Credentials or private infrastructure |
+| `.nouc-studio/friction/journal.jsonl` | Project-local friction log (gitignored via `.nouc-studio/friction/.gitignore`, never copied into builds or packages) |
 | `evidence/lineage_graph.json`, `evidence/lineage_traces.json` | Source coordinates, SHA-256 hashes, values, snippets, and assumptions |
-| `evidence/qa_report.json`, `pipeline_report.json` | User need, input manifest, check outcomes, and diagnostics |
+| `evidence/qa_report.json`, `evidence/acceptance_checks.json`, `pipeline_report.json` | User need, input manifest, check outcomes, and diagnostics |
 | `data/*.parquet` and `app.py` | Copied input values, column schemas, and titles |
-| `recording/` (`marimo-export` Recording v1) & `*_offline_report.html` | Captured JSON summaries, Arrow tables, and proof strings across states |
+| `recording/` (`marimo-export` Recording v1) & `*_offline_report.html` | Captured JSON summaries, Arrow tables, QA checks, and proof strings across states |
 | Browser recordings, screenshots, and logs | Rendered data, session URLs, or diagnostic details |
 | DOCX, PPTX, XLSX, PDF, and images | Embedded authorship, comments, hidden content, and metadata |
 
@@ -47,8 +48,8 @@ git diff --stat
 git diff --cached --name-only
 git diff --cached --check
 git diff --cached
-git ls-files .env private
-git check-ignore private/example.csv dist/public-example/app.py
+git ls-files .env private .nouc-studio/friction
+git check-ignore private/example.csv dist/public-example/app.py .nouc-studio/friction/journal.jsonl
 ```
 
 The `git ls-files` command should list no private files. Review names, contact
@@ -68,8 +69,8 @@ restricts which example files may enter an archive. Preserve those allowlists.
 Adding a blanket `examples/` or workspace include would broaden the public
 artifact boundary to unrelated inputs.
 
-The wheel contains runtime code and the six bundled agent instructions/skills.
+The wheel contains runtime code and the seven bundled agent instructions/skills.
 The source distribution also includes selected docs, executable public examples,
-and synthetic test fixtures. Generated apps, recordings, and private input
-folders remain excluded. Follow the [publishing guide](publishing.md) for a
-local package build and inspection.
+and synthetic test fixtures. Generated apps, recordings, local friction logs,
+and private input folders remain excluded. Follow the [publishing guide](publishing.md)
+for a local package build and inspection.

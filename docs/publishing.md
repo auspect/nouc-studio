@@ -96,9 +96,9 @@ uv run python scripts/release.py inspect dist/package
 uv run twine check --strict dist/package/*
 ```
 
-The wheel contains the Python package, the six canonical agent/skill
+The wheel contains the Python package, the seven canonical agent/skill
 resources consumed by `nouc init` (`AGENTS.md`, `.github/copilot-instructions.md`,
-`.github/agents/nouc-studio.agent.md`, and the three `skills/*/SKILL.md` files),
+`.github/agents/nouc-studio.agent.md`, and the four `skills/*/SKILL.md` files),
 the complete Apache-2.0 license, and original copyright attribution in `NOTICE`.
 The sdist adds the canonical bootstrap sources, tests, release checker, selected
 documentation, public example scripts, and explicitly listed synthetic fixtures.

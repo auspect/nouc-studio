@@ -1,4 +1,4 @@
-"""Tests for the strictly optional marimo-studio adapter and native Marimo 0.26+ runner."""
+"""Tests confirming marimo-studio is retired and native Marimo 0.26+ runner commands work."""
 
 from __future__ import annotations
 
@@ -11,48 +11,32 @@ from typer.testing import CliRunner
 
 from nouc_studio.cli import app
 from nouc_studio.notebook.runner import NotebookLaunchError, marimo_server_command
-from nouc_studio.studio_adapter import check_studio_availability
 
 
-def test_core_dependencies_do_not_require_marimo_studio() -> None:
+def test_core_dependencies_retire_marimo_studio_and_wigglystuff() -> None:
     root = Path(__file__).resolve().parents[1]
     project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
     deps = project["project"]["dependencies"]
-    assert not any(dep.lower().startswith("marimo-studio") for dep in deps)
-    assert not any(dep.lower().startswith("wigglystuff") for dep in deps)
+    all_optional = [
+        dep for group in project["project"].get("optional-dependencies", {}).values() for dep in group
+    ]
+    assert not any(dep.lower().startswith("marimo-studio") for dep in [*deps, *all_optional])
+    assert not any(dep.lower().startswith("wigglystuff") for dep in [*deps, *all_optional])
     assert any(dep.lower().startswith("marimo>=") for dep in deps)
     assert any(dep.lower().startswith("marimo-export>=") for dep in deps)
     assert "marimo_studio" not in sys.modules
 
 
-def test_studio_availability_reports_clear_guidance_when_uninstalled(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import importlib.util
-
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "marimo_studio" else object())
-    status = check_studio_availability()
-    assert status.installed is False
-    assert status.marimo_version is not None
-    assert "optional" in status.guidance.lower()
-    assert "nouc run" in status.guidance
-    assert "nouc export" in status.guidance
-
-
-def test_cli_studio_command_exits_cleanly_when_optional_package_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    import importlib.util
-
-    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "marimo_studio" else object())
-    nb = tmp_path / "app.py"
-    nb.write_text("# placeholder\n", encoding="utf-8")
-
+def test_studio_subcommand_is_retired_from_cli() -> None:
     runner = CliRunner()
-    res = runner.invoke(app, ["studio", str(nb)])
-    assert res.exit_code == 1
-    assert "optional" in res.output.lower()
-    assert "nouc run" in res.output
+    res = runner.invoke(app, ["studio"])
+    assert res.exit_code != 0
+    help_res = runner.invoke(app, ["--help"])
+    assert help_res.exit_code == 0
+    assert "run" in help_res.output
+    assert "export" in help_res.output
+    assert "check-browser" in help_res.output
+    assert "friction" in help_res.output
 
 
 def test_native_marimo_server_command_builds_expected_argv(tmp_path: Path) -> None:

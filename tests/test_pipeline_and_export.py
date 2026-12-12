@@ -118,15 +118,25 @@ def test_end_to_end_pipeline_relocation_and_marimo_export(tmp_path: Path) -> Non
     def _by_role(metrics: list[dict[str, object]], kind: str) -> dict[str, object]:
         if kind == "revenue":
             return next(m for m in metrics if m["scalable"] and "revenue" in str(m["label"]).lower())
+        if kind == "customers":
+            return next(m for m in metrics if "total customers" in str(m["label"]).lower())
         return next(m for m in metrics if m["unit"] == "rows")
 
     assert _by_role(base_metrics, "revenue")["value"] == pytest.approx(775000.0)
     assert _by_role(down_metrics, "revenue")["value"] == pytest.approx(697500.0)
     assert _by_role(up_metrics, "revenue")["value"] == pytest.approx(852500.0)
+    assert _by_role(base_metrics, "customers")["value"] == pytest.approx(304.0)
+    assert _by_role(down_metrics, "customers")["value"] == pytest.approx(304.0)
+    assert _by_role(up_metrics, "customers")["value"] == pytest.approx(304.0)
     assert _by_role(base_metrics, "rows")["value"] == 6.0
     assert _by_role(down_metrics, "rows")["value"] == 6.0
     assert _by_role(up_metrics, "rows")["value"] == 6.0
     assert len(base_state["active_dataset"]) == 6
+    # active_dataset in upside must scale revenue/cost, NEVER customers!
+    up_cols = set(up_state["active_dataset"][0].keys())
+    assert "revenue_scenario" in up_cols
+    assert "cost_scenario" in up_cols
+    assert "customers_scenario" not in up_cols
 
     # Offline HTML report must contain zero CDN links and embed all 3 scenario names
     html_text = offline_html.read_text(encoding="utf-8")
@@ -175,14 +185,19 @@ def test_generated_notebook_sql_helper_blocks_external_access(tmp_path: Path) ->
         "mod = importlib.util.module_from_spec(spec)\n"
         "spec.loader.exec_module(mod)\n"
         "tables = {'active_dataset': pl.DataFrame({'item': ['a', 'b'], 'amount': [10, 20]})}\n"
-        "ok_df, ok_err = mod.run_readonly_sql('SELECT SUM(amount) AS total FROM active_dataset', tables)\n"
-        f"bad_df, bad_err = mod.run_readonly_sql(\"SELECT * FROM read_csv({str(secret_path)!r})\", tables)\n"
-        "drop_df, drop_err = mod.run_readonly_sql('DROP TABLE active_dataset', tables)\n"
+        "ok_df, ok_err = mod.execute_readonly_sql('SELECT SUM(amount) AS total FROM active_dataset', tables)\n"
+        f"bad_df, bad_err = mod.execute_readonly_sql(\"SELECT * FROM read_csv({str(secret_path)!r})\", tables)\n"
+        "drop_df, drop_err = mod.execute_readonly_sql('DROP TABLE active_dataset', tables)\n"
+        "ext_df, ext_err = mod.execute_readonly_sql('SELECT * FROM duckdb_extensions()', tables)\n"
+        "rng_df, rng_err = mod.execute_readonly_sql('SELECT * FROM range(10000000000)', tables)\n"
         "print(json.dumps({\n"
         "  'ok_total': float(ok_df['total'][0]) if ok_df is not None else None,\n"
         "  'ok_err': ok_err,\n"
         "  'bad_err': bad_err,\n"
         "  'drop_err': drop_err,\n"
+        "  'ext_err': ext_err,\n"
+        "  'rng_rows': rng_df.height,\n"
+        "  'rng_err': rng_err,\n"
         "}))\n"
     )
     proc = subprocess.run(
@@ -198,10 +213,15 @@ def test_generated_notebook_sql_helper_blocks_external_access(tmp_path: Path) ->
     assert payload["ok_err"] is None
     assert payload["bad_err"] is not None
     assert payload["drop_err"] is not None
+    assert payload["ext_err"] is not None
+    assert payload["rng_rows"] == 500
+    assert payload["rng_err"] is None
 
 
 def test_generator_escapes_hostile_title_and_keeps_valid_python(tmp_path: Path) -> None:
-    """Hostile titles/descriptions must never break generated Python or inject HTML."""
+    """Hostile titles/descriptions must be HTML-escaped in rendered output and keep valid Python."""
+    import importlib.util
+
     df = pl.DataFrame({"val": [1.0, 2.0]})
     engine = LineageGraphEngine()
     generator = NotebookGenerator(output_dir=tmp_path / "hostile")
@@ -216,3 +236,14 @@ def test_generator_escapes_hostile_title_and_keeps_valid_python(tmp_path: Path) 
     gate = VerificationGate(cwd=tmp_path)
     res = gate.verify_notebook(Path(bundle.notebook_path), run_session=False)
     assert res.all_passed, res
+
+    spec = importlib.util.spec_from_file_location("hostile_nb", bundle.notebook_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _, defs = mod.app.run()
+    rendered_html = defs["overview_panel"].text
+    assert "<script>alert(1)</script>" not in rendered_html
+    assert "<img onerror=alert(1)>" not in rendered_html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered_html
+    assert "&lt;img onerror=alert(1)&gt;" in rendered_html

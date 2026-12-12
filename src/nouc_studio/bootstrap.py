@@ -21,7 +21,8 @@ from uuid import uuid4
 SKILL_NAMES = (
     "nouc-lineage-analysis",
     "nouc-marimo-export",
-    "nouc-optional-studio",
+    "nouc-ux-design",
+    "nouc-workflow-adaptation",
 )
 COPILOT_FILES = (
     "AGENTS.md",

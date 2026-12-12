@@ -134,3 +134,21 @@ def test_unvalidated_metric_with_unknown_uncertainty_never_receives_grade_a() ->
     assert u.composite_confidence_score is None
     assert any("capped at C" in c for c in u.caveats)
     assert any("unknown" in c.lower() for c in u.caveats)
+
+
+def test_legacy_confidence_interval_95_migrates_compatibly_to_heuristic_range() -> None:
+    """Backward compatibility: pre-redesign JSON payloads with confidence_interval_95 still deserialize."""
+    legacy_payload = {
+        "extraction_confidence": 0.99,
+        "data_completeness": 1.0,
+        "validation_pass_rate": 1.0,
+        "epistemic_uncertainty_pct": 2.0,
+        "confidence_interval_95": [98.0, 102.0],
+        "trust_grade": "A",
+    }
+    profile = UncertaintyProfile.model_validate(legacy_payload)
+    assert profile.heuristic_range == (98.0, 102.0)
+    assert profile.uncertainty_method == "quadrature_heuristic"
+    dumped = profile.model_dump(mode="json")
+    assert dumped["heuristic_range"] == [98.0, 102.0]
+    assert "confidence_interval_95" not in dumped

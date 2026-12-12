@@ -1,33 +1,19 @@
-"""Bounded, read-only DuckDB SQL execution over registered Polars DataFrames."""
+"""Single canonical bounded, read-only DuckDB SQL executor over registered Polars tables.
+
+Both the Python API (`execute_readonly_sql`, `BoundedQueryExecutor`) and every
+generated standalone Marimo notebook execute the exact same canonical validation
+and DuckDB execution source exported via `export_standalone_readonly_sql_source()`.
+"""
 
 from __future__ import annotations
 
+import inspect
 import re
 from typing import Any
 
 import duckdb
 import polars as pl
 from pydantic import BaseModel, Field
-
-FORBIDDEN_SQL_KEYWORDS = re.compile(
-    r"\b("
-    r"DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|CREATE|REPLACE|ATTACH|DETACH|COPY|"
-    r"INSTALL|LOAD|CALL|PRAGMA|EXPORT|IMPORT|SET|RESET|FORCE|CHECKPOINT|VACUUM|PIVOT_WIDER"
-    r")\b",
-    re.IGNORECASE,
-)
-
-FORBIDDEN_SQL_FUNCTIONS = re.compile(
-    r"\b("
-    r"read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_ndjson|"
-    r"read_ndjson_auto|read_text|read_blob|sniff_csv|parquet_scan|parquet_metadata|"
-    r"parquet_schema|parquet_file_metadata|glob|duckdb_secrets|duckdb_settings|"
-    r"current_setting|getenv|system|shell"
-    r")\s*\(",
-    re.IGNORECASE,
-)
-
-ALLOWED_SQL_STARTS = frozenset({"SELECT", "WITH", "SUMMARIZE", "DESCRIBE"})
 
 
 class QueryExecutionResult(BaseModel):
@@ -45,26 +31,30 @@ class QueryExecutionResult(BaseModel):
     error_message: str | None = None
 
 
-def _strip_sql_literals_and_comments(sql: str) -> str:
-    """Remove SQL comments and single-quoted string literals before structural checks."""
+def validate_readonly_sql(sql: str) -> tuple[bool, str | None]:
+    """Validate that a SQL string is a single, read-only query without file/admin access."""
+    stripped = (sql or "").strip()
+    if not stripped:
+        return False, "Empty SQL query."
+
     out: list[str] = []
     i = 0
-    n = len(sql)
+    n = len(stripped)
     while i < n:
-        ch = sql[i]
-        if ch == "-" and i + 1 < n and sql[i + 1] == "-":
-            newline = sql.find("\n", i + 2)
+        ch = stripped[i]
+        if ch == "-" and i + 1 < n and stripped[i + 1] == "-":
+            newline = stripped.find("\n", i + 2)
             i = n if newline == -1 else newline + 1
             out.append(" ")
-        elif ch == "/" and i + 1 < n and sql[i + 1] == "*":
-            end = sql.find("*/", i + 2)
+        elif ch == "/" and i + 1 < n and stripped[i + 1] == "*":
+            end = stripped.find("*/", i + 2)
             i = n if end == -1 else end + 2
             out.append(" ")
         elif ch == "'":
             i += 1
             while i < n:
-                if sql[i] == "'":
-                    if i + 1 < n and sql[i + 1] == "'":
+                if stripped[i] == "'":
+                    if i + 1 < n and stripped[i + 1] == "'":
                         i += 2
                         continue
                     i += 1
@@ -74,16 +64,8 @@ def _strip_sql_literals_and_comments(sql: str) -> str:
         else:
             out.append(ch)
             i += 1
-    return "".join(out)
 
-
-def validate_readonly_sql(sql: str) -> tuple[bool, str | None]:
-    """Validate that a SQL string is a single, read-only query without file/admin access."""
-    stripped = sql.strip()
-    if not stripped:
-        return False, "Empty SQL query."
-
-    normalized = _strip_sql_literals_and_comments(stripped).strip()
+    normalized = "".join(out).strip()
     if normalized.endswith(";"):
         normalized = normalized[:-1].strip()
     if not normalized:
@@ -91,12 +73,33 @@ def validate_readonly_sql(sql: str) -> tuple[bool, str | None]:
     if ";" in normalized:
         return False, "Multiple SQL statements are not allowed."
 
+    allowed_starts = {"SELECT", "WITH", "SUMMARIZE", "DESCRIBE"}
     first_word = normalized.split()[0].upper()
-    if first_word not in ALLOWED_SQL_STARTS:
-        return False, f"Only single read-only SELECT/WITH/SUMMARIZE/DESCRIBE queries are allowed (got '{first_word}')."
-    if FORBIDDEN_SQL_KEYWORDS.search(normalized):
+    if first_word not in allowed_starts:
+        return (
+            False,
+            f"Only single read-only SELECT/WITH/SUMMARIZE/DESCRIBE queries are allowed (got '{first_word}').",
+        )
+
+    forbidden_kw = re.compile(
+        r"\b("
+        r"DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|CREATE|REPLACE|ATTACH|DETACH|COPY|"
+        r"INSTALL|LOAD|CALL|PRAGMA|EXPORT|IMPORT|SET|RESET|FORCE|CHECKPOINT|VACUUM|PIVOT_WIDER"
+        r")\b",
+        re.IGNORECASE,
+    )
+    forbidden_fn = re.compile(
+        r"\b("
+        r"read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_ndjson|"
+        r"read_ndjson_auto|read_text|read_blob|sniff_csv|parquet_scan|parquet_metadata|"
+        r"parquet_schema|parquet_file_metadata|glob|duckdb_secrets|duckdb_settings|"
+        r"duckdb_extensions|current_setting|getenv|system|shell"
+        r")\s*\(",
+        re.IGNORECASE,
+    )
+    if forbidden_kw.search(normalized):
         return False, "Query contains forbidden mutating or administrative SQL keywords."
-    if FORBIDDEN_SQL_FUNCTIONS.search(normalized):
+    if forbidden_fn.search(normalized):
         return False, "Query references forbidden file-reading or host-inspection functions."
     return True, None
 
@@ -109,8 +112,8 @@ def execute_readonly_sql(
 ) -> tuple[pl.DataFrame, str | None]:
     """Execute a single read-only SQL query in an isolated, external-access-disabled DuckDB engine.
 
-    Only the explicitly supplied ``tables`` are registered. External file/network
-    access is disabled and DuckDB configuration is locked before executing the query.
+    Applies ``limit(max_rows)`` inside DuckDB before materialization so unbounded
+    generators (such as ``SELECT * FROM range(10000000000)``) never exhaust memory.
     """
     is_safe, err = validate_readonly_sql(sql)
     if not is_safe:
@@ -123,13 +126,18 @@ def execute_readonly_sql(
                 conn.register(tbl_name, tbl_df)
             conn.execute("SET enable_external_access = false")
             conn.execute("SET lock_configuration = true")
-            result_df = conn.execute(clean_sql).pl()
+            relation = conn.sql(clean_sql)
+            result_df = relation.limit(max_rows).pl() if max_rows > 0 else relation.pl()
     except (duckdb.Error, RuntimeError, ValueError) as exc:
         return pl.DataFrame(), str(exc)
-
-    if max_rows > 0 and result_df.height > max_rows:
-        result_df = result_df.head(max_rows)
     return result_df, None
+
+
+def export_standalone_readonly_sql_source() -> str:
+    """Return the exact canonical SQL validator and executor decorated for Marimo `@app.function`."""
+    validate_src = inspect.getsource(validate_readonly_sql).rstrip()
+    execute_src = inspect.getsource(execute_readonly_sql).rstrip()
+    return f"@app.function\n{validate_src}\n\n\n@app.function\n{execute_src}"
 
 
 class BoundedQueryExecutor:

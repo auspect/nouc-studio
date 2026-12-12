@@ -43,6 +43,9 @@ llm = [
 extraction = [
     "kreuzberg>=3.0.0",
 ]
+browser = [
+    "playwright>=1.50.0",
+]
 
 [project.scripts]
 nouc = "nouc_studio.cli:app"
@@ -75,7 +78,8 @@ packages = ["src/nouc_studio"]
 ".github/agents/nouc-studio.agent.md" = "nouc_studio/_bootstrap/.github/agents/nouc-studio.agent.md"
 "skills/nouc-lineage-analysis/SKILL.md" = "nouc_studio/_bootstrap/skills/nouc-lineage-analysis/SKILL.md"
 "skills/nouc-marimo-export/SKILL.md" = "nouc_studio/_bootstrap/skills/nouc-marimo-export/SKILL.md"
-"skills/nouc-optional-studio/SKILL.md" = "nouc_studio/_bootstrap/skills/nouc-optional-studio/SKILL.md"
+"skills/nouc-ux-design/SKILL.md" = "nouc_studio/_bootstrap/skills/nouc-ux-design/SKILL.md"
+"skills/nouc-workflow-adaptation/SKILL.md" = "nouc_studio/_bootstrap/skills/nouc-workflow-adaptation/SKILL.md"
 
 [tool.hatch.build.targets.sdist]
 include = [
@@ -84,7 +88,8 @@ include = [
     "/.github/agents/nouc-studio.agent.md",
     "/skills/nouc-lineage-analysis/SKILL.md",
     "/skills/nouc-marimo-export/SKILL.md",
-    "/skills/nouc-optional-studio/SKILL.md",
+    "/skills/nouc-ux-design/SKILL.md",
+    "/skills/nouc-workflow-adaptation/SKILL.md",
     "/src/nouc_studio",
     "/tests",
     "/scripts",

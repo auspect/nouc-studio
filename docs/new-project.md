@@ -3,7 +3,7 @@
 Use a published wheel with Python 3.12+ and [uv](https://docs.astral.sh/uv/).
 No clone of the Nouc development repository or model API key is required: the
 core pipeline runs offline and deterministically on **Marimo 0.26+** and
-**`marimo-export` 0.3+**, without requiring `marimo-studio`.
+**`marimo-export` 0.3+**.
 
 ## Initialize a project (PowerShell)
 
@@ -18,7 +18,7 @@ uv run nouc init --agent copilot
 ```
 
 Use `--agent agents` instead of `--agent copilot` when using an `AGENTS.md`-native
-agent (Antigravity, Claude Code, Codex, OpenCode, or `marimo pair`) and you do
+agent (Claude Code, Codex, Antigravity, OpenCode, or `marimo pair`) and you do
 not need `.github/copilot-instructions.md` or `.github/agents/nouc-studio.agent.md`.
 
 For a prerelease on TestPyPI, add an explicit TestPyPI index in `pyproject.toml`:
@@ -33,7 +33,8 @@ url = "https://test.pypi.org/simple/"
 explicit = true
 ```
 
-The `verify` extra supplies `ruff`, `ty`, and `pytest`. Add `nouc-studio[llm]`
+The `verify` extra supplies `ruff`, `ty`, and `pytest`. Add `nouc-studio[browser]`
+for Playwright desktop browser checks (`nouc check-browser`), and `nouc-studio[llm]`
 only if you explicitly opt into cloud or self-hosted LLM assumption enrichment.
 
 ## One-shot initialization with uvx
@@ -48,13 +49,13 @@ uvx --python 3.13 --from "nouc-studio" nouc init --agent agents
 An application that runs `nouc build`, `nouc run`, or `nouc export` still needs
 project dependencies (`uv add "nouc-studio[verify]"`).
 
-## Build, run, pair, and export
+## Build, run, pair, export, and verify
 
 ```powershell
-# 1. Build a self-contained Marimo 0.26+ notebook + evidence bundle
+# 1. Build a self-contained Marimo 0.26+ notebook + evidence bundle + verified recording
 uv run nouc build --need "Audit quarterly revenue and costs" --input data/revenue.csv --output dist/rev_app --export --offline-html
 
-# 2. Serve natively on Marimo 0.26+ (zero Studio build step)
+# 2. Serve natively on Marimo 0.26+ (zero frontend build step)
 uv run nouc run dist/rev_app/app.py
 
 # 3. Edit live with --watch (works directly with `marimo pair`)
@@ -63,13 +64,10 @@ uv run nouc edit dist/rev_app/app.py
 # 4. Re-capture or verify lightweight multi-state recordings (marimo-export 0.3+)
 uv run nouc export dist/rev_app/app.py --output dist/rev_app/recording --replace --offline-html
 uv run nouc verify dist/rev_app/app.py --ty --recording dist/rev_app/recording
-```
 
-Need custom React/Svelte frontend projections? `marimo-studio` is strictly
-optional and never installed in the core environment (as of `marimo-studio 0.4.2`,
-it pins `marimo==0.25.2`, conflicting with `marimo>=0.26.1`). See
-[`skills/nouc-optional-studio/SKILL.md`](../skills/nouc-optional-studio/SKILL.md)
-and [`docs/redesign-2026-12.md`](redesign-2026-12.md) for isolated use.
+# 5. Exercise the live app and offline HTML in headless Chromium (1440x900 & 1280x800)
+uv run --with playwright nouc check-browser dist/rev_app/app.py --offline-html dist/rev_app/app_offline_report.html
+```
 
 ## Repeat, upgrade, or inspect initialization
 
@@ -77,13 +75,14 @@ and [`docs/redesign-2026-12.md`](redesign-2026-12.md) for isolated use.
 uv run nouc init --agent copilot --dry-run
 uv run nouc init --agent copilot
 uv run nouc models
+uv run nouc friction audit-instructions
 ```
 
-`init --agent copilot` writes six managed resources: `AGENTS.md`,
+`init --agent copilot` writes seven managed resources: `AGENTS.md`,
 `.github/copilot-instructions.md`, `.github/agents/nouc-studio.agent.md`, and
-three `skills/*/SKILL.md` files (`nouc-lineage-analysis`, `nouc-marimo-export`,
-`nouc-optional-studio`). `init --agent agents` writes four managed resources
-(`AGENTS.md` plus the three skills).
+four `skills/*/SKILL.md` files (`nouc-lineage-analysis`, `nouc-marimo-export`,
+`nouc-ux-design`, `nouc-workflow-adaptation`). `init --agent agents` writes
+five managed resources (`AGENTS.md` plus the four skills).
 
 Its versioned manifest is `.nouc-studio/bootstrap.json`. Keep these files in
 your application's Git history. An identical rerun does not rewrite them. On an

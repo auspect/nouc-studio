@@ -1,13 +1,15 @@
 """Generate clean, self-contained Marimo 0.26+ notebooks with an explicit evidence contract.
 
-Design rules (aligned with marimo-agent-kit and marimo-export 0.3+):
+Design rules (aligned with marimo-agent-kit, nouc-ux-design, and marimo-export 0.3+):
 - PEP 723 metadata targeting marimo>=0.26.1 (no marimo-studio pin, no external CDNs).
 - `with app.setup:` holds imports only.
 - Pure helper logic lives in `@app.function` definitions so every `@app.cell` stays
   short (< 60 lines) with <= 4 private names and zero unescaped `mo.Html` strings.
+- Embeds the exact canonical read-only DuckDB SQL validator & executor exported
+  from `nouc_studio.query.executor` (zero duplicate SQL implementations).
 - Compute once into typed exports (`metrics_summary`, `metrics_table`, `active_dataset`,
-  `selected_trace`, `qa_table`) so native `marimo run`, `marimo-export`, or any optional
-  external view can consume the exact same authoritative results.
+  `selected_trace`, `qa_table`) so native `marimo run`, `marimo-export`, and Python
+  readers consume the exact same authoritative results.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from pydantic import BaseModel, Field
 
 from nouc_studio.graph.engine import LineageGraphEngine
 from nouc_studio.graph.models import MetricLineageTrace
+from nouc_studio.query.executor import export_standalone_readonly_sql_source
 from nouc_studio.verification.pointblank_qa import PointblankValidationReport
 
 
@@ -59,6 +62,7 @@ def render_notebook_source(
     nb_dir = notebook_path.resolve().parent
     data_rel = Path(os.path.relpath(data_dir.resolve(), nb_dir)).as_posix()
     evidence_rel = Path(os.path.relpath(evidence_dir.resolve(), nb_dir)).as_posix()
+    sql_functions_source = export_standalone_readonly_sql_source()
 
     return f'''# /// script
 # requires-python = ">=3.12"
@@ -76,6 +80,7 @@ __generated_with = "0.26.1"
 app = marimo.App(width="full", app_title={app_title!r})
 
 with app.setup:
+    import html
     import json
     import re
     from pathlib import Path
@@ -99,6 +104,10 @@ def format_metric_value(val, unit_label: str) -> str:
         return f"{{num:,.2f}}%"
     if unit_label in ("rows", "count", "sections"):
         return f"{{int(round(num)):,}} {{unit_label}}"
+    if not unit_label:
+        if abs(num - round(num)) < 1e-6:
+            return f"{{int(round(num)):,}}"
+        return f"{{num:,.1f}}" if abs(num) >= 1000 else f"{{num:,.2f}}"
     if abs(num) >= 1000:
         return f"{{num:,.1f}} {{unit_label}}".strip()
     return f"{{num:,.2f}} {{unit_label}}".strip()
@@ -116,6 +125,20 @@ def prioritize_tables(tables: dict) -> list[str]:
 
 
 @app.function
+def extract_scalable_columns(lineage_payload: dict) -> dict[str, list[str]]:
+    mapping: dict[str, list[str]] = {{}}
+    for node in lineage_payload.get("nodes", []):
+        if not isinstance(node, dict):
+            continue
+        meta = node.get("metadata") or {{}}
+        table_id = meta.get("table_id")
+        cols = meta.get("scalable_columns")
+        if isinstance(table_id, str) and isinstance(cols, list):
+            mapping[table_id] = [str(c) for c in cols]
+    return mapping
+
+
+@app.function
 def evaluate_scenario(traces: list[dict], shock_pct: float, trust_filter: str) -> tuple[dict, list[dict]]:
     factor = 1.0 + (shock_pct / 100.0)
     rows: list[dict] = []
@@ -130,7 +153,9 @@ def evaluate_scenario(traces: list[dict], shock_pct: float, trust_filter: str) -
             continue
         raw_val = metric.get("value_preview")
         unit = str(metric.get("unit") or "")
-        scalable = bool((metric.get("metadata") or {{}}).get("scalable", False))
+        meta = metric.get("metadata") or {{}}
+        is_count = bool(meta.get("is_count", unit in ("rows", "count", "sections")))
+        scalable = bool(meta.get("scalable", False)) and not is_count
         ep_pct = unc.get("epistemic_uncertainty_pct")
         method = str(unc.get("uncertainty_method") or "unknown")
         val_rate = unc.get("validation_pass_rate")
@@ -158,12 +183,14 @@ def evaluate_scenario(traces: list[dict], shock_pct: float, trust_filter: str) -
 
         qa_label = f"{{float(val_rate) * 100.0:.1f}}%" if isinstance(val_rate, (int, float)) else "Unvalidated"
         unc_label = f"±{{float(ep_pct):.2f}}%" if isinstance(ep_pct, (int, float)) else "Unknown"
+        scale_status = "Yes" if scalable else ("Fixed (count)" if is_count else "Fixed (non-additive)")
         card = {{
             "metric_id": metric.get("node_id", ""),
             "label": metric.get("label", "Metric"),
             "value": numeric_val if numeric_val is not None else raw_val,
             "display_value": display_val,
             "unit": unit,
+            "is_count": is_count,
             "scalable": scalable,
             "trust_grade": grade,
             "uncertainty_method": method,
@@ -179,7 +206,7 @@ def evaluate_scenario(traces: list[dict], shock_pct: float, trust_filter: str) -
             {{
                 "Metric": card["label"],
                 "Value": display_val,
-                "Scaled by Scenario": "Yes" if scalable else "Fixed count/invariant",
+                "Scaled by Scenario": scale_status,
                 "Heuristic Range": range_str,
                 "Uncertainty": unc_label,
                 "Grade": grade,
@@ -237,46 +264,7 @@ def build_trace_mermaid(trace: dict | None, lineage_edges: list[dict]) -> str:
     return "\\n".join(lines)
 
 
-@app.function
-def run_readonly_sql(sql: str, tables: dict) -> tuple[pl.DataFrame, str | None]:
-    stripped = (sql or "").strip()
-    if not stripped:
-        return pl.DataFrame(), "Enter a read-only SELECT, WITH, SUMMARIZE, or DESCRIBE query."
-    no_comments = re.sub(r"--[^\\n]*|/\\*.*?\\*/", " ", stripped, flags=re.DOTALL)
-    no_strings = re.sub(r"'(?:''|[^'])*'", "''", no_comments).strip()
-    if no_strings.endswith(";"):
-        no_strings = no_strings[:-1].strip()
-    if ";" in no_strings:
-        return pl.DataFrame(), "Blocked: multiple SQL statements are not allowed."
-    first_word = no_strings.split()[0].upper() if no_strings.split() else ""
-    if first_word not in {{"SELECT", "WITH", "SUMMARIZE", "DESCRIBE"}}:
-        return pl.DataFrame(), f"Blocked: only read-only SELECT/WITH/SUMMARIZE/DESCRIBE queries are allowed (got {{first_word}})."
-    forbidden_kw = re.compile(
-        r"\\b(DROP|DELETE|UPDATE|INSERT|ALTER|TRUNCATE|CREATE|REPLACE|ATTACH|DETACH|COPY|"
-        r"INSTALL|LOAD|CALL|PRAGMA|EXPORT|IMPORT|SET|RESET|FORCE|CHECKPOINT|VACUUM)\\b",
-        re.IGNORECASE,
-    )
-    forbidden_fn = re.compile(
-        r"\\b(read_csv|read_csv_auto|read_parquet|read_json|read_json_auto|read_ndjson|"
-        r"read_text|read_blob|sniff_csv|parquet_scan|parquet_metadata|parquet_schema|"
-        r"glob|duckdb_secrets|duckdb_settings|current_setting|getenv)\\s*\\(",
-        re.IGNORECASE,
-    )
-    if forbidden_kw.search(no_strings):
-        return pl.DataFrame(), "Blocked: mutating or administrative SQL keyword detected."
-    if forbidden_fn.search(no_strings):
-        return pl.DataFrame(), "Blocked: external file-reading or host-inspection function detected."
-    clean_sql = stripped.rstrip(";").strip()
-    try:
-        with duckdb.connect(":memory:") as conn:
-            for name, frame in tables.items():
-                conn.register(name, frame)
-            conn.execute("SET enable_external_access = false")
-            conn.execute("SET lock_configuration = true")
-            result = conn.execute(clean_sql).pl()
-        return result.head(500), None
-    except (duckdb.Error, ValueError) as exc:
-        return pl.DataFrame(), str(exc)
+{sql_functions_source}
 
 
 @app.cell
@@ -299,6 +287,7 @@ def load_artifacts():
     lineage_payload = json.loads(lineage_file.read_text(encoding="utf-8")) if lineage_file.exists() else {{"nodes": [], "edges": []}}
     traces_payload = json.loads(traces_file.read_text(encoding="utf-8")) if traces_file.exists() else []
     qa_payload = json.loads(qa_file.read_text(encoding="utf-8")) if qa_file.exists() else []
+    scalable_columns_map = extract_scalable_columns(lineage_payload)
     return (
         app_title_text,
         data_directory,
@@ -306,6 +295,7 @@ def load_artifacts():
         lineage_payload,
         loaded_tables,
         qa_payload,
+        scalable_columns_map,
         traces_payload,
         user_need_text,
     )
@@ -352,7 +342,14 @@ def scenario_controls(loaded_tables, traces_payload):
 
 
 @app.cell
-def compute_scenario(dataset_choice, loaded_tables, shock_pct, traces_payload, trust_filter):
+def compute_scenario(
+    dataset_choice,
+    loaded_tables,
+    scalable_columns_map,
+    shock_pct,
+    traces_payload,
+    trust_filter,
+):
     active_shock = float(shock_pct.value or 0.0)
     active_filter = str(trust_filter.value or "All grades (A-F)")
     metrics_summary, metric_rows = evaluate_scenario(traces_payload, active_shock, active_filter)
@@ -360,11 +357,13 @@ def compute_scenario(dataset_choice, loaded_tables, shock_pct, traces_payload, t
 
     selected_name = str(dataset_choice.value or "")
     base_df = loaded_tables.get(selected_name, pl.DataFrame())
-    num_cols = [c for c, dt in zip(base_df.columns, base_df.dtypes, strict=False) if dt.is_numeric()]
+    allowed_cols = [
+        c for c in scalable_columns_map.get(selected_name, []) if c in base_df.columns
+    ]
     factor = 1.0 + (active_shock / 100.0)
-    if num_cols and base_df.height > 0 and active_shock != 0.0:
+    if allowed_cols and base_df.height > 0 and active_shock != 0.0:
         active_dataset = base_df.with_columns(
-            [(pl.col(c) * factor).round(4).alias(f"{{c}}_scenario") for c in num_cols[:3]]
+            [(pl.col(c) * factor).round(4).alias(f"{{c}}_scenario") for c in allowed_cols[:3]]
         )
     else:
         active_dataset = base_df
@@ -403,23 +402,42 @@ def overview_view(
     trust_filter,
     user_need_text,
 ):
+    safe_title = html.escape(str(app_title_text))
+    safe_need = html.escape(str(user_need_text))
+    all_metrics = metrics_summary.get("metrics", [])
+    hero_metrics = [m for m in all_metrics if m.get("unit") not in ("rows", "sections")][:3]
+    if not hero_metrics:
+        hero_metrics = all_metrics[:3]
+    row_metrics = [m for m in all_metrics if m.get("unit") == "rows"]
+    coverage_note = (
+        f" · Coverage: **{{row_metrics[0]['display_value']}}**"
+        if row_metrics
+        else f" · Preview rows: **{{active_dataset.height}}**"
+    )
     stat_cards = [
         mo.stat(
-            label=m["label"],
+            label=m["label"].split(" — ")[0],
             value=m["display_value"],
-            caption=f"Grade {{m['trust_grade']}} · Range: {{m['heuristic_range_display']}} · {{m['primary_source']}}",
+            caption=(
+                f"Grade {{m['trust_grade']}} · "
+                + (
+                    f"±{{m['epistemic_uncertainty_pct']:.1f}}% heuristic"
+                    if isinstance(m.get("epistemic_uncertainty_pct"), (int, float))
+                    else "Uncertainty unknown"
+                )
+            ),
             bordered=True,
         )
-        for m in metrics_summary.get("metrics", [])[:4]
+        for m in hero_metrics
     ]
     headline = mo.md(
-        f"# {{app_title_text}}\\n\\n"
-        f"**Objective:** {{user_need_text}}\\n\\n"
-        f"Active scenario: **{{active_shock:+.1f}}%** (applied only to additive metrics; counts remain fixed)."
+        f"# {{safe_title}}\\n\\n"
+        f"**Objective:** {{safe_need}}\\n\\n"
+        f"Active scenario: **{{active_shock:+.1f}}%** (applied only to scalable continuous metrics; counts and rates stay fixed){{coverage_note}}."
     )
-    controls_bar = mo.hstack([shock_pct, trust_filter, dataset_choice], widths="equal", gap=1.0)
+    controls_bar = mo.hstack([shock_pct, trust_filter, dataset_choice], widths="equal", wrap=True, gap=0.75)
     cards_row = (
-        mo.hstack(stat_cards, widths="equal", gap=1.0)
+        mo.hstack(stat_cards, widths="equal", wrap=True, gap=0.75)
         if stat_cards
         else mo.callout(mo.md("No metrics match the active trust grade filter."), kind="warn")
     )
@@ -478,7 +496,7 @@ def lineage_view(lineage_payload, metric_choice, qa_table, selected_trace):
 
 @app.cell
 def explorer_view(loaded_tables, sql_input):
-    sql_result_df, sql_error = run_readonly_sql(sql_input.value, loaded_tables)
+    sql_result_df, sql_error = execute_readonly_sql(sql_input.value, loaded_tables)
     tables_list = ", ".join(f"`{{name}}`" for name in sorted(loaded_tables)) or "*none*"
     result_block = (
         mo.callout(mo.md(f"**Query rejected or failed:** `{{sql_error}}`"), kind="warn")
@@ -562,24 +580,24 @@ class NotebookGenerator:
         )
         qa_rows: list[dict[str, Any]] = [
             {
-                "table_id": r.table_id,
-                "all_passed": r.all_passed,
-                "step_count": r.step_count,
-                "mean_pass_rate_pct": round(r.mean_pass_rate * 100.0, 2),
-                "failed_steps": ", ".join(str(s) for s in r.failed_steps) or "None",
+                "Table": report.table_id,
+                "Steps": report.step_count,
+                "Mean Pass Rate": f"{report.mean_pass_rate * 100.0:.1f}%",
+                "Failed Steps": ", ".join(str(s) for s in report.failed_steps) or "None",
+                "Status": "PASS" if report.all_passed else "FAIL",
             }
-            for r in qa_reports
+            for report in qa_reports
         ]
         qa_json_path.write_text(json.dumps(qa_rows, indent=2), encoding="utf-8")
 
-        source = render_notebook_source(
+        notebook_source = render_notebook_source(
             app_title=app_title,
             user_need=user_need,
             notebook_path=notebook_path,
             data_dir=self.data_dir,
             evidence_dir=self.evidence_dir,
         )
-        notebook_path.write_text(source, encoding="utf-8")
+        notebook_path.write_text(notebook_source, encoding="utf-8")
         write_default_recording_plan(plan_path)
 
         return GeneratedNotebookBundle(
@@ -589,9 +607,7 @@ class NotebookGenerator:
             traces_json_path=str(traces_json_path),
             qa_json_path=str(qa_json_path),
             recording_plan_path=str(plan_path),
-            launch_run_command=f'uv run nouc run "{notebook_path}"',
-            launch_edit_command=f'uv run nouc edit "{notebook_path}"',
-            export_recording_command=(
-                f'uv run nouc export "{notebook_path}" --output "{self.output_dir / "recording"}" --replace'
-            ),
+            launch_run_command=f"uv run nouc run {notebook_path}",
+            launch_edit_command=f"uv run nouc edit {notebook_path}",
+            export_recording_command=f"uv run nouc export {notebook_path} --output {self.output_dir / 'recording'}",
         )

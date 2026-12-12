@@ -1,11 +1,16 @@
 """Unit tests for VerificationGate (Marimo 0.26+), Monty Sandbox, Pointblank QA, disclosure, and introspection."""
 
+import json
+import shutil
 import subprocess
 from pathlib import Path
 
 import polars as pl
 import pytest
+from typer.testing import CliRunner
 
+from nouc_studio.cli import app as cli_app
+from nouc_studio.config import NoucConfig
 from nouc_studio.graph import (
     GraphNode,
     LineageGraphEngine,
@@ -13,9 +18,12 @@ from nouc_studio.graph import (
     SourceCoordinates,
     UncertaintyProfile,
 )
+from nouc_studio.pipeline import AnalysisPipeline
 from nouc_studio.verification import (
+    AcceptanceCheck,
     MontySandboxRunner,
     VerificationGate,
+    VerificationStage,
     audit_explanation_disclosure,
     run_pointblank_validation,
     verify_live_python_symbol,
@@ -142,3 +150,82 @@ def test_verification_subprocess_timeout(
     result = getattr(gate, check)(notebook)
     assert not result.passed
     assert any("timeout" in d.lower() for d in result.diagnostics)
+
+
+def test_numeric_oracle_fails_when_lineage_trace_is_tampered(tmp_path: Path) -> None:
+    """Tampering recorded metric values fails independent Parquet recomputation."""
+    csv_path = tmp_path / "rev.csv"
+    csv_path.write_text("region,revenue\nNorth,100.0\nSouth,200.0\n", encoding="utf-8")
+    out_dir = tmp_path / "built"
+    pipeline = AnalysisPipeline(config=NoucConfig(project_root=tmp_path, default_llm_model="offline"))
+    report = pipeline.run(user_need="Check revenue", input_paths=[csv_path], output_dir=out_dir)
+    assert report.all_passed
+
+    # Tamper recorded revenue total in evidence/lineage_traces.json (300 -> 999)
+    traces_file = out_dir / "evidence" / "lineage_traces.json"
+    traces = json.loads(traces_file.read_text(encoding="utf-8"))
+    for trace in traces:
+        if trace["metric_node"]["node_id"].endswith("_sum_revenue"):
+            trace["metric_node"]["value_preview"] = 999.0
+    traces_file.write_text(json.dumps(traces, indent=2), encoding="utf-8")
+
+    gate = VerificationGate(cwd=tmp_path)
+    tampered = gate.verify_notebook(out_dir / "app.py", run_session=False)
+    assert not tampered.all_passed
+    oracle = next(c for c in tampered.checks if c.stage == VerificationStage.NUMERIC_ORACLE)
+    assert not oracle.passed
+    assert any("Parquet recomputation mismatch" in d for d in oracle.diagnostics)
+
+
+def test_acceptance_checks_fail_on_wrong_expected_value_and_pass_on_exact(tmp_path: Path) -> None:
+    """`nouc verify --checks` validates caller-supplied expected figures and fails on mismatches."""
+    csv_path = tmp_path / "rev.csv"
+    csv_path.write_text("region,revenue\nNorth,100.0\nSouth,200.0\n", encoding="utf-8")
+    out_dir = tmp_path / "built"
+    pipeline = AnalysisPipeline(config=NoucConfig(project_root=tmp_path, default_llm_model="offline"))
+    report = pipeline.run(
+        user_need="Check revenue",
+        input_paths=[csv_path],
+        output_dir=out_dir,
+        acceptance_checks=[
+            AcceptanceCheck(metric_id="metric_rev_sum_revenue", expected=300.0, tolerance=0.01)
+        ],
+    )
+    assert report.all_passed
+
+    wrong_checks = tmp_path / "wrong_checks.json"
+    wrong_checks.write_text(
+        json.dumps([{"metric_id": "metric_rev_sum_revenue", "expected": 500.0, "tolerance": 0.01}]),
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    bad_res = runner.invoke(cli_app, ["verify", str(out_dir / "app.py"), "--checks", str(wrong_checks)])
+    assert bad_res.exit_code == 1
+    assert "Acceptance check failed" in bad_res.output or "FAIL" in bad_res.output
+
+    good_checks = tmp_path / "good_checks.json"
+    good_checks.write_text(
+        json.dumps([{"metric_id": "metric_rev_sum_revenue", "expected": 300.0, "tolerance": 0.01}]),
+        encoding="utf-8",
+    )
+    good_res = runner.invoke(cli_app, ["verify", str(out_dir / "app.py"), "--checks", str(good_checks)])
+    assert good_res.exit_code == 0, good_res.output
+
+
+def test_mak_flag_fails_closed_when_mak_is_missing_from_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`--mak` fails closed with exit code 1 when `mak` is not installed on PATH."""
+    nb = tmp_path / "app.py"
+    nb.write_text("import marimo\napp = marimo.App()\n@app.cell\ndef c():\n    x = 1\n    return (x,)\n", encoding="utf-8")
+    real_which = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "mak" else real_which(name))
+
+    gate = VerificationGate(cwd=tmp_path)
+    mak_res = gate.run_mak_verifier(nb, require_installed=True)
+    assert not mak_res.passed
+    assert not mak_res.skipped
+    assert any("found on PATH" in d for d in mak_res.diagnostics)
+
+    cli_res = CliRunner().invoke(cli_app, ["verify", str(nb), "--mak"])
+    assert cli_res.exit_code == 1

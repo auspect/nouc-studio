@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 UncertaintyMethod = Literal["quadrature_heuristic", "unknown"]
 
@@ -113,6 +113,21 @@ class UncertaintyProfile(BaseModel):
         default=TrustGrade.C_MODERATE,
         description="Computed heuristic trust grade (A through F).",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _migrate_legacy_confidence_interval_95(cls, data: Any) -> Any:
+        """Accept legacy serialized ``confidence_interval_95`` by migrating it to ``heuristic_range``."""
+        if not isinstance(data, dict):
+            return data
+        if "confidence_interval_95" in data:
+            migrated = dict(data)
+            legacy_val = migrated.pop("confidence_interval_95")
+            if migrated.get("heuristic_range") is None and legacy_val is not None:
+                migrated["heuristic_range"] = legacy_val
+                migrated.setdefault("uncertainty_method", "quadrature_heuristic")
+            return migrated
+        return data
 
     @property
     def composite_confidence_score(self) -> float | None:

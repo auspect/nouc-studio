@@ -353,6 +353,7 @@ def test_unrelated_files_must_not_enter_wheel(tmp_path: Path) -> None:
         ".github/workflows/publish.yml", ".github/unmanaged.md",
         "src/nouc_studio/_bootstrap/.github/workflows/private.yml",
         ".nouc-studio/bootstrap-backups/personal/AGENTS.md",
+        ".nouc-studio/friction/journal.jsonl",
     ],
 )
 def test_local_state_and_demos_must_not_enter_sdist(tmp_path: Path, unwanted: str) -> None:
@@ -371,6 +372,7 @@ def test_local_state_and_demos_must_not_enter_sdist(tmp_path: Path, unwanted: st
         "nouc_studio/_bootstrap/.github/workflows/private.yml",
         "nouc_studio/_bootstrap/.github/unmanaged.md",
         "nouc_studio/_bootstrap/.nouc-studio/bootstrap-backups/personal/AGENTS.md",
+        "nouc_studio/_bootstrap/.nouc-studio/friction/journal.jsonl",
     ],
 )
 def test_package_namespace_does_not_allow_local_state_or_unrelated_github_files(

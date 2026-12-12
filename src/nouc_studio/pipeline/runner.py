@@ -1,11 +1,11 @@
-"""Deterministic 5-stage analysis & evidence pipeline on Marimo 0.26+ (Studio strictly optional)."""
+"""Deterministic 5-stage analysis & evidence pipeline on Marimo 0.26+ and marimo-export 0.3+."""
 
 from __future__ import annotations
 
+import json
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 
 import polars as pl
 from pydantic import BaseModel, Field
@@ -22,9 +22,18 @@ from nouc_studio.graph.models import (
 )
 from nouc_studio.ingestion.pipeline import IngestionManifest, MultimodalIngestor
 from nouc_studio.notebook.generator import GeneratedNotebookBundle, NotebookGenerator
-from nouc_studio.pipeline.planner import MetricSpec, plan_exploratory_metrics
+from nouc_studio.pipeline.planner import (
+    MetricSpec,
+    plan_exploratory_metrics,
+    scalable_columns_for_table,
+)
 from nouc_studio.verification.disclosure import DisclosureAuditReport, audit_explanation_disclosure
-from nouc_studio.verification.gate import VerificationGate, VerificationSuiteReport
+from nouc_studio.verification.gate import (
+    AcceptanceCheck,
+    VerificationGate,
+    VerificationSuiteReport,
+    load_acceptance_checks,
+)
 from nouc_studio.verification.monty_sandbox import MontySandboxRunner
 from nouc_studio.verification.pointblank_qa import (
     PointblankValidationReport,
@@ -75,37 +84,19 @@ class PipelineReport(BaseModel):
         )
 
 
-def _build_metric_monty_assertions(traces: list[MetricLineageTrace]) -> list[tuple[str, dict[str, Any]]]:
-    """Derive real domain/consistency assertions in Monty from the computed metrics."""
-    assertions: list[tuple[str, dict[str, Any]]] = []
-    for trace in traces:
-        val = trace.metric_node.value_preview
-        u = trace.propagated_uncertainty
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            if trace.metric_node.unit in ("rows", "sections", "count"):
-                assertions.append(("val >= 0", {"val": float(val)}))
-            if u.heuristic_range is not None:
-                low, high = u.heuristic_range
-                assertions.append(
-                    ("low <= val <= high", {"low": float(low), "val": float(val), "high": float(high)})
-                )
-    return assertions
-
-
 class AnalysisPipeline:
-    """Deterministic pipeline: Ingest -> Plan -> Compute & QA -> Generate Marimo 0.26+ -> Verify (+ optional Export)."""
+    """Sequential, deterministic, offline-first analysis compiler.
 
-    STAGE_ORDER = [
-        "1_ingest",
-        "2_plan",
-        "3_compute_and_qa",
-        "4_generate_notebook",
-        "5_verify",
-    ]
+    Stages:
+        1. ``1_ingest`` — Multimodal ingestion with SHA-256 provenance (fails explicitly on empty inputs unless ``allow_demo_fallback=True``).
+        2. ``2_plan`` — Conservative metric planning with unified additivity/count rules (optional LLM assumption if ``[llm]`` extra is installed).
+        3. ``3_compute_and_qa`` — Pointblank QA, real Monty sandbox evaluation, and rustworkx lineage DAG.
+        4. ``4_generate_notebook`` — Idiomatic PEP 723 Marimo 0.26+ notebook + evidence JSON + recording plan (+ optional ``marimo-export`` recording).
+        5. ``5_verify`` — Deterministic gate (`marimo check --strict`, isolated `marimo export session`, `ruff`, independent Parquet/acceptance numeric oracle, optional `ty`/`mak`/`recording`) + disclosure audit.
+    """
 
     def __init__(self, config: NoucConfig | None = None) -> None:
         self.config = config or NoucConfig()
-        self.llm_runtime_status = self.config.apply_llm_environment()
         self.monty = MontySandboxRunner(max_duration_secs=self.config.monty_timeout_ms / 1000.0)
 
     def run(
@@ -116,6 +107,7 @@ class AnalysisPipeline:
         output_dir: Path,
         app_title: str = "Nouc Analysis Notebook",
         metric_specs: list[MetricSpec] | None = None,
+        acceptance_checks: list[AcceptanceCheck] | Path | None = None,
         allow_demo_fallback: bool = False,
         run_ty: bool = False,
         run_mak: bool = False,
@@ -130,6 +122,12 @@ class AnalysisPipeline:
         graph = LineageGraphEngine()
         telemetry: list[PipelineStageTelemetry] = []
         warnings: list[str] = []
+
+        resolved_checks: list[AcceptanceCheck] = (
+            load_acceptance_checks(acceptance_checks)
+            if isinstance(acceptance_checks, Path)
+            else list(acceptance_checks or [])
+        )
 
         def notify(stage_id: str, label: str) -> None:
             if on_stage is not None:
@@ -154,6 +152,15 @@ class AnalysisPipeline:
             )
             manifest = ingestor.ingest_paths([fallback_csv])
             warnings.append("Used explicit synthetic demo fallback dataset because no input files were found.")
+
+        # Attach unified scenario scalability metadata onto each ingested table source node
+        for tbl in manifest.tabular_artifacts:
+            src_node_id = f"src_tbl_{tbl.table_id}"
+            if graph.has_node(src_node_id):
+                src_node = graph.get_node(src_node_id)
+                src_node.metadata["table_id"] = tbl.table_id
+                src_node.metadata["scalable_columns"] = scalable_columns_for_table(tbl)
+
         telemetry.append(
             PipelineStageTelemetry(
                 stage_id="1_ingest",
@@ -280,7 +287,14 @@ class AnalysisPipeline:
                     formula_latex=spec.formula_latex,
                     value_preview=computed_val,
                     unit=spec.unit,
-                    metadata={"scalable": spec.scalable, "exploratory": spec.exploratory},
+                    metadata={
+                        "table_id": spec.table_id,
+                        "column_name": spec.column_name,
+                        "aggregation": spec.aggregation,
+                        "is_count": spec.is_count,
+                        "scalable": spec.scalable,
+                        "exploratory": spec.exploratory,
+                    },
                     uncertainty=UncertaintyProfile(
                         extraction_confidence=1.0,
                         data_completeness=1.0,
@@ -319,6 +333,12 @@ class AnalysisPipeline:
             traces=traces,
             qa_reports=pb_reports,
         )
+        if resolved_checks:
+            checks_file = output_dir / "evidence" / "acceptance_checks.json"
+            checks_file.write_text(
+                json.dumps([c.model_dump(mode="json") for c in resolved_checks], indent=2),
+                encoding="utf-8",
+            )
         telemetry.append(
             PipelineStageTelemetry(
                 stage_id="4_generate_notebook",
@@ -357,16 +377,15 @@ class AnalysisPipeline:
             )
 
         # Stage 5: Verify
-        notify("5_verify", "Deterministic Verification Gate & Disclosure Audit")
+        notify("5_verify", "Deterministic Verification Gate, Numeric Oracle & Disclosure Audit")
         t0 = time.perf_counter()
         gate = VerificationGate(
             cwd=self.config.project_root,
             monty_timeout_secs=self.config.monty_timeout_ms / 1000.0,
         )
-        monty_assertions = _build_metric_monty_assertions(traces)
         verification_report = gate.verify_notebook(
             Path(bundle.notebook_path),
-            monty_assertions=monty_assertions,
+            acceptance_checks=resolved_checks or None,
             run_ty=run_ty,
             run_session=True,
             run_mak=run_mak,
@@ -376,7 +395,7 @@ class AnalysisPipeline:
         telemetry.append(
             PipelineStageTelemetry(
                 stage_id="5_verify",
-                label="Deterministic Verification Gate & Disclosure Audit",
+                label="Deterministic Verification Gate, Numeric Oracle & Disclosure Audit",
                 duration_ms=round((time.perf_counter() - t0) * 1000.0, 2),
                 status="completed" if verification_report.all_passed else "failed",
                 summary=(

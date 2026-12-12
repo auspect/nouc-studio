@@ -7,48 +7,76 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import time
 from pathlib import Path
 
 from nouc_studio.config import NoucConfig
 from nouc_studio.export.recorder import read_recording_state
-from nouc_studio.pipeline.runner import AnalysisPipeline, PipelineReport
+from nouc_studio.pipeline.runner import AnalysisPipeline
+from nouc_studio.verification.gate import AcceptanceCheck
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def check_figures(report: PipelineReport) -> None:
-    """Compare computed figures against hand-calculated expectations for the synthetic CSV."""
-    expectations = {("*", "count"): 6, ("revenue", "sum"): 691900.0, ("operating_cost", "sum"): 252100.0}
-    values = {trace.metric_node.node_id: trace.metric_node.value_preview for trace in report.traces}
-    for (column, aggregation), expected in expectations.items():
-        matches = [
-            spec for spec in report.planned_metrics
-            if spec.column_name == column and spec.aggregation == aggregation
-        ]
-        if len(matches) != 1:
-            raise RuntimeError(f"Expected one {aggregation} metric for {column}.")
-        actual = values[matches[0].metric_id]
-        if not isinstance(actual, (int, float)) or not math.isclose(actual, expected, abs_tol=1e-6):
-            raise RuntimeError(f"Incorrect {aggregation} for {column}: {actual!r}; expected {expected}.")
-
-
-def check_recording_scenarios(recording_dir: Path) -> dict[str, dict[str, float]]:
-    """Verify multi-state marimo-export scenarios: additive revenue scales, row counts stay fixed."""
-    observed: dict[str, dict[str, float]] = {}
-    for alias, factor in (("baseline", 1.0), ("downside", 0.9), ("upside", 1.1)):
-        state = read_recording_state(recording_dir, alias)
-        metrics = {m["metric_id"]: m for m in state["metrics_summary"]["metrics"]}
-        rev = next(v for k, v in metrics.items() if k.endswith("_sum_revenue"))
-        rows = next(v for k, v in metrics.items() if k.endswith("_row_count"))
-        expected_rev = round(691900.0 * factor, 4)
-        if not math.isclose(float(rev["value"]), expected_rev, abs_tol=1e-2):
-            raise RuntimeError(f"State '{alias}': expected revenue {expected_rev}, got {rev['value']}.")
-        if int(rows["value"]) != 6:
-            raise RuntimeError(f"State '{alias}': row count must remain 6, got {rows['value']}.")
-        observed[alias] = {"revenue": float(rev["value"]), "row_count": float(rows["value"])}
-    return observed
+def build_walkthrough_acceptance_checks(*, include_scenarios: bool) -> list[AcceptanceCheck]:
+    """Independently calculated expectations for the 6-row synthetic CSV."""
+    checks = [
+        AcceptanceCheck(
+            metric_id="metric_quarterly_financials_row_count",
+            expected=6.0,
+            tolerance=0.0,
+            state="baseline",
+            description="Six input rows in quarterly_financials.csv",
+        ),
+        AcceptanceCheck(
+            metric_id="metric_quarterly_financials_sum_revenue",
+            expected=691900.0,
+            tolerance=1e-2,
+            state="baseline",
+            description="Hand-computed sum of synthetic revenue column",
+        ),
+        AcceptanceCheck(
+            metric_id="metric_quarterly_financials_sum_operating_cost",
+            expected=252100.0,
+            tolerance=1e-2,
+            state="baseline",
+            description="Hand-computed sum of synthetic operating_cost column",
+        ),
+    ]
+    if include_scenarios:
+        checks.extend(
+            [
+                AcceptanceCheck(
+                    metric_id="metric_quarterly_financials_sum_revenue",
+                    expected=622710.0,
+                    tolerance=1e-2,
+                    state="downside",
+                    description="-10% shock on additive revenue",
+                ),
+                AcceptanceCheck(
+                    metric_id="metric_quarterly_financials_row_count",
+                    expected=6.0,
+                    tolerance=0.0,
+                    state="downside",
+                    description="Row count must remain invariant under -10% shock",
+                ),
+                AcceptanceCheck(
+                    metric_id="metric_quarterly_financials_sum_revenue",
+                    expected=761090.0,
+                    tolerance=1e-2,
+                    state="upside",
+                    description="+10% shock on additive revenue",
+                ),
+                AcceptanceCheck(
+                    metric_id="metric_quarterly_financials_row_count",
+                    expected=6.0,
+                    tolerance=0.0,
+                    state="upside",
+                    description="Row count must remain invariant under +10% shock",
+                ),
+            ]
+        )
+    return checks
 
 
 def main() -> None:
@@ -67,24 +95,35 @@ def main() -> None:
         project_root=ROOT,
         default_llm_model="offline",
     )
+    acceptance_checks = build_walkthrough_acceptance_checks(include_scenarios=not args.skip_export)
     pipeline = AnalysisPipeline(config)
     report = pipeline.run(
         user_need="Inspect six synthetic records, their exploratory totals, lineage, and scenario sensitivity.",
         input_paths=[ROOT / "examples" / "sample_bundle" / "quarterly_financials.csv"],
         output_dir=output,
         app_title="Synthetic data walkthrough",
+        acceptance_checks=acceptance_checks,
         run_ty=True,
         export_recording=not args.skip_export,
         render_offline_html=not args.skip_export,
     )
-    check_figures(report)
     if not report.all_passed:
         raise RuntimeError("Build or verification checks failed. Inspect pipeline_report.json.")
 
     recording_scenarios: dict[str, dict[str, float]] = {}
     recording_stats: dict[str, object] | None = None
     if report.recording_report is not None:
-        recording_scenarios = check_recording_scenarios(Path(report.recording_report.output_dir))
+        recording_dir = Path(report.recording_report.output_dir)
+        for alias in ("baseline", "downside", "upside"):
+            state = read_recording_state(recording_dir, alias)
+            metrics = {m["metric_id"]: m for m in state["metrics_summary"]["metrics"]}
+            rev = next(v for k, v in metrics.items() if k.endswith("_sum_revenue"))
+            rows = next(v for k, v in metrics.items() if k.endswith("_row_count"))
+            # Also confirm latency_ms was NOT scaled into active_dataset in upside/downside
+            dataset_cols = list(state["active_dataset"][0].keys()) if state.get("active_dataset") else []
+            if "latency_ms_scenario" in dataset_cols:
+                raise RuntimeError(f"State '{alias}': non-additive latency_ms was scaled in active_dataset.")
+            recording_scenarios[alias] = {"revenue": float(rev["value"]), "row_count": float(rows["value"])}
         recording_stats = {
             "states": report.recording_report.states,
             "file_count": report.recording_report.file_count,
