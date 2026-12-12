@@ -1,123 +1,91 @@
 # How Nouc Studio works
 
-Nouc combines a deterministic analysis pipeline with instructions for an external
-coding agent. Keep these two paths distinct: the agent can implement an agreed
-business workflow; the generic CLI currently constructs exploratory summaries.
+Nouc Studio is an **auditable analysis and evidence compiler** targeting modern
+**Marimo (`>=0.26.1`)** and **`marimo-export` (`>=0.3.0`)**. It combines a
+deterministic 5-stage Python pipeline with concise agent instructions (`AGENTS.md`
+and three focused skills). `marimo-studio` is strictly optional and decoupled
+from the core runtime so Marimo backend upgrades are never blocked by Studio's
+version pins.
 
-This guide describes the source reviewed on **2026-10-23**. The
-[OpenUI review](openui-review-2026-10.md) proposes changes separately.
+For the full first-principles rationale, empirical measurements, retired
+components, and evaluated alternatives, see the
+[December 2026 redesign ADR](redesign-2026-12.md).
 
-## From files to views
+## From files to verified notebooks and recordings
 
-| Stage | Current behavior | Source |
+| Stage | Behavior | Source |
 | --- | --- | --- |
-| Ingest | Read supported files; persist tables; record hashes, coordinates and code symbols | [ingestion](../src/nouc_studio/ingestion/pipeline.py) |
-| Plan | Count rows; summarize the first three numeric columns; avoid totals for recognized non-additive names | [specialists](../src/nouc_studio/agents/specialists.py) |
-| Compute | Evaluate planned expressions in Monty; run Pointblank checks; connect sources, assumptions, transforms and metrics | [builder](../src/nouc_studio/agents/specialists.py) |
-| Generate | Write a reactive notebook, JSON evidence and three Studio projections | [generator](../src/nouc_studio/studio/generator.py) |
-| Verify and report | Check the notebook; attempt Ruff repair; audit explanation text; write an orchestration report | [orchestrator](../src/nouc_studio/agents/orchestrator.py) |
+| `1_ingest` | Read supported files; persist normalized Parquet tables; record SHA-256 hashes, physical coordinates, and AST symbols; fail explicitly (`EmptyIngestionError`) unless `allow_demo_fallback=True` | [ingestion](../src/nouc_studio/ingestion/pipeline.py) |
+| `2_plan` | Count rows; summarize up to three numeric columns; mark `scalable: bool` explicitly so counts/rates/ratios are never scaled by scenario shocks; optionally add one LLM assumption only when `[llm]` is installed and configured (surfacing warnings on failure) | [planner](../src/nouc_studio/pipeline/planner.py) |
+| `3_compute_and_qa` | Execute planned formulas in `pydantic-monty`; run Pointblank data quality checks; connect sources, checks, assumptions, transforms, and metrics in a `rustworkx.PyDiGraph` | [runner](../src/nouc_studio/pipeline/runner.py) |
+| `4_generate_notebook` | Write `evidence/*.json`, a self-contained PEP 723 Marimo 0.26+ `app.py` (with `with app.setup:`, `@app.function`, native `mo.stat`/`mo.ui.tabs`/`mo.mermaid`, zero CDNs, zero unescaped `mo.Html`), and `recording.plan.yaml` | [notebook generator](../src/nouc_studio/notebook/generator.py) |
+| `4b_export_recording` *(optional)* | Record verified multi-state snapshots (`baseline`, `downside`, `upside`) via `marimo-export 0.3+` over Host Protocol v1 (JSON + Apache Arrow IPC + SHA-256 digest), plus optional zero-CDN `file://` interactive HTML | [recorder](../src/nouc_studio/export/recorder.py) |
+| `5_verify` | Run `marimo check --strict --format json`, isolated `marimo export session`, `ruff check`, real metric assertions in Monty, optional `ty`, optional external `mak verifier`, optional `marimo-export` SHA-256 verification, and deterministic explanation disclosure checks | [verification gate](../src/nouc_studio/verification/gate.py) |
 
-The orchestrator records five sequential stages, with publication represented by
-local report writing. It does not deploy a web service. A graph of stages does
-not imply concurrent or autonomous model agents.
+The stages execute sequentially inside [`AnalysisPipeline`](../src/nouc_studio/pipeline/runner.py)
+and emit `pipeline_report.json`. There are no hidden autonomous agent loops, no
+shadow failure-memory databases, and no mandatory frontend build toolchain.
 
-The optional PydanticAI call produces one short assumption. It does not choose
-formulas or turn a methodology document into executable policy. Failures in that
-optional call are currently swallowed. The default planner also creates a
-synthetic fallback table when no usable artifacts are ingested. Inspect the
-manifest before interpreting any generated number as a source observation.
+## Data contract and optional presentation layers
 
-## Data and calculation evidence
+Every generated `app.py` computes authoritative state once and exposes a clean
+variable contract:
 
-The [graph models](../src/nouc_studio/graph/models.py) represent source files and
-fragments, code symbols, transformations, checks, assumptions and metrics.
-`MetricLineageTrace` collects a metric's ancestors, ordered steps, uncertainty and
-explanation. Source coordinates vary with the reader: a sheet range, document
-page, code line span or file reference has different precision.
+- `metrics_summary` (`dict`): scenario shock, active trust filter, and audited metric payloads (including `scalable`, `heuristic_range`, `uncertainty_method`, `trust_grade`, `primary_source`, `caveats`).
+- `metrics_table` (`pl.DataFrame`): tabular summary for display or Arrow export.
+- `active_dataset` (`pl.DataFrame`): currently selected ingested table.
+- `selected_trace` (`dict`): full `MetricLineageTrace` for the selected metric.
+- `qa_table` (`pl.DataFrame`): Pointblank validation checks.
 
-The graph records what the pipeline computed and where inputs came from. It
-does not establish that the chosen population, units, aggregation or business
-definition is correct. A source hash establishes byte identity, not truth.
-An average of cohort rates is descriptive unless the denominator and weighting
-policy are supplied. Parsing a Python file for AST symbols does not execute it.
+Because the notebook owns computation and data contracts, **four presentation
+paths** consume the exact same authoritative outputs without duplicating logic:
 
-The generated notebook reloads data and evidence from its output directory.
-Its `main`, `audit` and `ops` projections share the reactive notebook. The scenario
-slider applies generic percentage changes; it is not a domain forecasting model.
-It currently scales numeric row-count metrics too, while audit retains the
-baseline trace. Main cards omit per-metric caveats and can display a fallback
-98% confidence score. Reset the scenario before comparing with saved evidence.
-The generated SQL view and the separate
-[`TransparentQueryChatEngine`](../src/nouc_studio/studio/querychat_engine.py)
-currently have different implementations. The latter synthesizes a few query
-patterns from keywords; the generated view accepts SQL directly.
+1. **Native Marimo 0.26+ (`nouc run app.py` / `nouc edit app.py`)** — 3 desktop tabs (`Overview & scenarios`, `Lineage & quality`, `SQL explorer`), live `--watch` editing, and `marimo pair` compatibility with zero JS build wait.
+2. **`marimo-export` 0.3+ recordings (`nouc export app.py`)** — lightweight SHA-256 verified JSON + Arrow recordings readable in Python (`read_recording_state`) without Marimo installed, or in JS via `@marimo-team/marimo-export`.
+3. **Zero-CDN offline HTML (`nouc export --offline-html`)** — self-contained `file://` report generated directly from the verified recording with client-side scenario switching and zero external network requests.
+4. **Optional `marimo-studio` (`nouc studio app.py`)** — strictly external adapter in [`studio_adapter.py`](../src/nouc_studio/studio_adapter.py) with zero top-level import; never required by core and never permitted to pin `marimo`.
+
+## Interpreting lineage and uncertainty
+
+[`LineageGraphEngine`](../src/nouc_studio/graph/engine.py) stores sources,
+fragments, code symbols, transforms, validations, assumptions, notebook cells,
+export artifacts, and metrics in a `rustworkx.PyDiGraph`. A source hash proves
+byte identity, not domain truth; AST parsing records symbol locations without
+executing ingested source code.
+
+[`propagate_uncertainty`](../src/nouc_studio/graph/uncertainty.py) applies a
+configured root-sum-square heuristic (`uncertainty_method="quadrature_heuristic"`)
+and stores bounds in `heuristic_range` (never mislabeled as a 95% statistical
+confidence interval). Missing validation (`validation_pass_rate=None`) caps the
+heuristic `TrustGrade` at `C` so unvalidated inputs cannot earn `A` or `B`.
+Unsupported uncertainty stays `None` (`uncertainty_method="unknown"`).
+
+## Security and execution boundaries
+
+- **Hardened read-only SQL explorer**: Both [`query/executor.py`](../src/nouc_studio/query/executor.py)
+  and the generated notebook's `run_readonly_sql` enforce single-statement
+  `SELECT`/`WITH`/`DESCRIBE`/`SHOW` queries, block mutating/admin SQL and
+  file/network table functions (`read_csv`, `read_parquet`, `read_json`,
+  `read_text`, `glob`, `getenv`, etc.), and configure an in-memory DuckDB
+  connection with `SET enable_external_access = false` and
+  `SET lock_configuration = true`. This blocks accidental file or network reads
+  from the SQL box; multi-tenant untrusted deployments still require OS/container
+  isolation.
+- **No leaked failure memory**: The legacy dual-tier `.insights/memory/` and
+  `~/.nouc-studio/memory/` stores and `adaptive_memory_snapshot.json` were
+  removed. No global cross-project episodes can enter a build output.
+- **Marimo `--sandbox` vs OS sandbox**: `--sandbox` isolates Python package
+  dependencies per PEP 723; it is not an OS security boundary. Monty constrains
+  only expressions evaluated through [`MontySandboxRunner`](../src/nouc_studio/verification/monty_sandbox.py).
 
 ## What verification establishes
 
-| Check | Establishes | Requires a separate check |
+| Check | Establishes | Does not establish alone |
 | --- | --- | --- |
-| Ruff and ty | Selected lint and type rules | Business meaning |
-| Marimo DAG and execution | Cell dependencies and runtime behavior | Every user interaction |
-| Monty | Supplied expression or assertion executes within its configured limits | Correctness of an untested formula |
-| Pointblank | Supplied data checks pass or fail | Policies absent from the check plan |
-| Layout checks | Selected properties of generated markup | Actual desktop usability |
-| Explanation audit | Heuristic checks for value, source and uncertainty mentions | Independent semantic validation |
-
-`nouc verify` supplies a generic `1 + 1 == 2` Monty assertion. Add meaningful
-domain invariants when implementing a business workflow. The module named
-`deepeval_auditor` uses local heuristics; its name does not establish that an
-external DeepEval evaluation ran. Browser acceptance means exercising the
-actual running Studio, not only evaluating notebook cells.
-
-The current build CLI does not convert every failed report into a nonzero exit
-status. The [walkthrough](../examples/offline_walkthrough.py) explicitly checks
-the report, view validations, explanation audits and expected fixture figures.
-
-## Interpreting uncertainty
-
-[`propagate_uncertainty`](../src/nouc_studio/graph/uncertainty.py) combines configured
-relative uncertainty terms and quality penalties. Trust grades use fixed
-thresholds. Independence assumptions, correlated ancestors and unknown
-uncertainty need domain review; the scores have no established empirical
-calibration in this repository.
-
-The generic range is stored in the legacy `confidence_interval_95` field.
-Display it as a **heuristic range**, with assumptions and caveats. Do not infer
-95% coverage or treat a missing range as zero uncertainty. `A` describes the
-current scoring rule, not independent certification of the calculation.
-
-## Execution and privacy boundaries
-
-Marimo's `--sandbox` creates a separate dependency environment from notebook
-metadata. It is not, by itself, an operating-system isolation boundary for
-untrusted notebook code. Monty constrains snippets evaluated through its own
-runner; the rest of the Python pipeline still executes in the host process.
-See [Marimo sandbox documentation](https://docs.marimo.io/guides/package_management/sandboxes/).
-
-SQL keyword filtering does not restrict all DuckDB file, network or extension
-capabilities. Treat the prototype explorer as a trusted local tool. A shared
-service needs a constrained query executor plus process/container isolation,
-resource limits and authorization. See
-[DuckDB's security model](https://www.duckdb.org/docs/current/operations_manual/securing_duckdb/overview).
-
-The memory stores persist raw diagnostic episodes. The builder serializes both
-tiers into generated artifacts. Use isolated memory for public examples and
-review exports separately from Git's ignore rules. The
-[public-data guide](public-data.md) describes the current boundary and its limits.
-
-Fresh memory stores are populated with bundled seed episodes. Their `verified`
-flag is stored metadata, not evidence of a check performed in the current run.
-Recheck version-sensitive advice against the installed API and current upstream
-documentation. Symbol existence alone does not establish behavior or provider
-model availability.
-
-## Extension points
-
-Keep a business metric specification separate from its presentation. Supply
-explicit formulas, units, snapshot rules, exclusions and expected outcomes;
-connect them to lineage and QA before selecting UI components. Preserve the
-source notebook and existing renderer while evaluating alternative interfaces.
-
-The [UI contract example](../examples/ui_contract.py) demonstrates one proposed
-boundary: a caller chooses a known metric ID and the backend supplies its value
-and evidence. It adds no OpenUI runtime, renderer or production API.
+| `marimo check --strict` | Valid reactive DAG, no cycle/redefinition/parse errors | Business logic correctness |
+| `marimo export session` (isolated) | Every notebook cell runs cleanly with 0 runtime errors | Interactive browser workflows |
+| `ruff check` & `ty check` | Static lint and type safety | Domain semantics |
+| `mak verifier --conseils` *(optional external)* | Marimo agent best-practice hygiene (`0` errors, warnings, conseils) | Visual layout |
+| `marimo-export` SHA-256 `verify()` | Recording integrity and multi-state reproducibility | Upstream data truth |
+| Pointblank QA & Monty assertions | Configured table checks and metric bounds pass | Unspecified business policies |
+| Desktop browser acceptance | Real DOM rendering, reactivity, SQL blocking, and layout at 1440×900 & 1280×800 | Exhaustive cross-OS behavior |

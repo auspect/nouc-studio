@@ -12,9 +12,6 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from nouc_studio.memory.models import FailureStage
-from nouc_studio.memory.store import AdaptiveMemoryStore
-
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT = runpy.run_path(str(ROOT / "examples" / "ui_contract.py"))
 
@@ -95,35 +92,32 @@ def test_sdist_example_paths_match_the_reviewed_allowlist() -> None:
     assert not any("user_inputs" in path or "private" in path for path in example_paths)
 
 
-def test_walkthrough_excludes_callers_memory_and_dotenv(tmp_path: Path) -> None:
-    canary = "SYNTHETIC_PRIVATE_MEMORY_CANARY_FOR_TEST_ONLY"
-    local = tmp_path / "caller-local"
-    global_dir = tmp_path / "caller-global"
-    memory = AdaptiveMemoryStore(local, global_dir)
-    memory.record_failure_and_fix(
-        stage=FailureStage.RUNTIME_EXECUTION,
-        library="synthetic-test",
-        error_type="SyntheticError",
-        error_message=canary,
-        root_cause="Synthetic privacy regression fixture",
-        verified_fix_description="Synthetic test record",
-        prevention_rule=canary,
-    )
-    # Loading this .env would fail config validation. The walkthrough must ignore it.
-    (tmp_path / ".env").write_text("INSIGHTS_PACKAGE_MANAGER=invalid-test-value\n", encoding="utf-8")
+def test_walkthrough_ignores_caller_dotenv_and_emits_no_memory_files(tmp_path: Path) -> None:
+    # Loading this .env would fail config validation if the walkthrough read caller cwd .env.
+    (tmp_path / ".env").write_text("NOUC_DEFAULT_LLM_MODEL=invalid-test-model\n", encoding="utf-8")
     output = tmp_path / "result"
     env = {
         **os.environ,
-        "INSIGHTS_LOCAL_MEMORY_DIR": str(local),
-        "INSIGHTS_GLOBAL_MEMORY_DIR": str(global_dir),
-        "INSIGHTS_DEFAULT_LLM_MODEL": "invalid-test-model",
+        "NOUC_DEFAULT_LLM_MODEL": "invalid-test-model",
     }
     result = subprocess.run(
-        [sys.executable, str(ROOT / "examples" / "offline_walkthrough.py"), "--output", str(output)],
-        cwd=tmp_path, env=env, capture_output=True, text=True, check=False, timeout=180,
+        [
+            sys.executable,
+            str(ROOT / "examples" / "offline_walkthrough.py"),
+            "--output",
+            str(output),
+            "--skip-export",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=180,
     )
     assert result.returncode == 0, result.stderr
-    assert canary not in (output / "adaptive_memory_snapshot.json").read_text(encoding="utf-8")
-    assert canary not in (output / "orchestration_report.json").read_text(encoding="utf-8")
-    assert canary not in result.stdout
-    assert any(episode.error_message == canary for episode in memory.list_episodes())
+    assert (output / "app.py").is_file()
+    assert (output / "pipeline_report.json").is_file()
+    assert not (output / "adaptive_memory_snapshot.json").exists()
+    assert not (output / ".insights").exists()
+    assert "invalid-test-model" not in (output / "pipeline_report.json").read_text(encoding="utf-8")

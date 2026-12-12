@@ -1,7 +1,7 @@
 [project]
 name = "nouc-studio"
 dynamic = ["version"]
-description = "Nouc Studio: Self-evolving multi-agent system using Marimo & Monty sandboxes to build auditable, explainable, multi-view Marimo Studio applications from multimodal inputs."
+description = "Nouc Studio: Auditable analysis and evidence compiler on modern Marimo (0.26+) with calculation lineage, Pointblank QA, Monty sandboxes, and lightweight marimo-export recordings."
 readme = "README.md"
 requires-python = ">=3.12"
 license = "Apache-2.0"
@@ -10,28 +10,24 @@ authors = [
     { name = "Nouc Studio Contributors" }
 ]
 dependencies = [
-    "marimo>=0.20.0",
-    "marimo-studio>=0.3.0",
+    "marimo>=0.26.1",
+    "marimo-export>=0.3.0",
     "polars>=1.20.0",
     "fastexcel>=0.12.0",
     "duckdb>=1.2.0,<2",
+    "pyarrow>=18.0.0",
     "pydantic>=2.10.0",
     "pydantic-settings>=2.7.0",
-    "pydantic-ai-slim[google]>=2.0.0",
-    "google-genai>=1.0.0",
-    "pydantic-monty>=0.0.3",
+    "pydantic-monty>=1.0.0",
     "rustworkx>=0.16.0",
-    "pointblank>=0.10.0",
-    "wigglystuff>=0.1.10",
-    "httpx>=0.28.0",
+    "pointblank>=1.0.0",
+    "pyyaml>=6.0.1",
     "rich>=13.9.0",
     "typer>=0.15.0",
-    "tomlkit>=0.13.0",
-    "pypdf>=6.21.4",
+    "pypdf>=6.0.0",
     "python-docx>=1.1.2",
     "python-pptx>=1.0.2",
-    "pillow>=13.0.0",
-    "pyarrow>=26.0.0",
+    "pillow>=11.0.0",
 ]
 
 [project.optional-dependencies]
@@ -40,8 +36,9 @@ verify = [
     "ty>=0.0.1a1",
     "pytest>=8.3.0",
 ]
-eval = [
-    "deepeval>=2.0.0",
+llm = [
+    "pydantic-ai-slim[google]>=2.0.0",
+    "google-genai>=1.0.0",
 ]
 extraction = [
     "kreuzberg>=3.0.0",
@@ -50,7 +47,6 @@ extraction = [
 [project.scripts]
 nouc = "nouc_studio.cli:app"
 nouc-studio = "nouc_studio.cli:app"
-insights = "nouc_studio.cli:app"
 
 [project.urls]
 Repository = "https://github.com/auspect/nouc-studio"
@@ -77,28 +73,18 @@ packages = ["src/nouc_studio"]
 "AGENTS.md" = "nouc_studio/_bootstrap/AGENTS.md"
 ".github/copilot-instructions.md" = "nouc_studio/_bootstrap/.github/copilot-instructions.md"
 ".github/agents/nouc-studio.agent.md" = "nouc_studio/_bootstrap/.github/agents/nouc-studio.agent.md"
-"skills/marimo-pair-sandbox/SKILL.md" = "nouc_studio/_bootstrap/skills/marimo-pair-sandbox/SKILL.md"
-"skills/deepwiki-live-grounding/SKILL.md" = "nouc_studio/_bootstrap/skills/deepwiki-live-grounding/SKILL.md"
-"skills/adaptive-failure-memory/SKILL.md" = "nouc_studio/_bootstrap/skills/adaptive-failure-memory/SKILL.md"
-"skills/epistemic-lineage-studio/SKILL.md" = "nouc_studio/_bootstrap/skills/epistemic-lineage-studio/SKILL.md"
-"skills/studio-experience-design/SKILL.md" = "nouc_studio/_bootstrap/skills/studio-experience-design/SKILL.md"
-"skills/studio-view-authoring/SKILL.md" = "nouc_studio/_bootstrap/skills/studio-view-authoring/SKILL.md"
-"skills/studio-view-authoring/references/example-patterns.md" = "nouc_studio/_bootstrap/skills/studio-view-authoring/references/example-patterns.md"
-"skills/studio-launch-recovery/SKILL.md" = "nouc_studio/_bootstrap/skills/studio-launch-recovery/SKILL.md"
+"skills/nouc-lineage-analysis/SKILL.md" = "nouc_studio/_bootstrap/skills/nouc-lineage-analysis/SKILL.md"
+"skills/nouc-marimo-export/SKILL.md" = "nouc_studio/_bootstrap/skills/nouc-marimo-export/SKILL.md"
+"skills/nouc-optional-studio/SKILL.md" = "nouc_studio/_bootstrap/skills/nouc-optional-studio/SKILL.md"
 
 [tool.hatch.build.targets.sdist]
 include = [
     "/AGENTS.md",
     "/.github/copilot-instructions.md",
     "/.github/agents/nouc-studio.agent.md",
-    "/skills/marimo-pair-sandbox/SKILL.md",
-    "/skills/deepwiki-live-grounding/SKILL.md",
-    "/skills/adaptive-failure-memory/SKILL.md",
-    "/skills/epistemic-lineage-studio/SKILL.md",
-    "/skills/studio-experience-design/SKILL.md",
-    "/skills/studio-view-authoring/SKILL.md",
-    "/skills/studio-view-authoring/references/example-patterns.md",
-    "/skills/studio-launch-recovery/SKILL.md",
+    "/skills/nouc-lineage-analysis/SKILL.md",
+    "/skills/nouc-marimo-export/SKILL.md",
+    "/skills/nouc-optional-studio/SKILL.md",
     "/src/nouc_studio",
     "/tests",
     "/scripts",
@@ -115,8 +101,7 @@ include = [
     "/docs/architecture.md",
     "/docs/openui-review-2026-10.md",
     "/docs/public-data.md",
-    "/docs/studio-launch.md",
-    "/docs/studio-launch-brief.md",
+    "/docs/redesign-2026-12.md",
     "/examples/README.md",
     "/examples/BRIEF.md",
     "/examples/offline_walkthrough.py",
@@ -149,6 +134,7 @@ ignore = ["E501", "B018"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["src"]
 
 [tool.uv]

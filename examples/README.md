@@ -1,151 +1,97 @@
 # Run the public examples
 
-These examples teach the existing pipeline and one proposed UI boundary. They
-use synthetic data and need no model API key. Run commands from a source
-checkout after `uv sync --locked`; these scripts are not installed in the wheel.
-The [working brief](BRIEF.md) records scope, units and acceptance conditions.
+These examples exercise the redesigned Marimo 0.26+ pipeline, verified
+`marimo-export 0.3+` recordings, and a strict UI evidence boundary. They use
+synthetic data and need no model API key. Run commands from a source checkout
+after `uv sync --locked`; these scripts are not installed in the wheel.
+The [working brief](BRIEF.md) records scope, units, and acceptance conditions.
 
-## 1. Build and verify a Studio
+## 1. Build, record, and verify the walkthrough app
 
 ```bash
 uv run python examples/offline_walkthrough.py
 ```
 
-The script reads only `sample_bundle/quarterly_financials.csv`. It disables
-`.env` loading, forces the model to `offline` and gives both memory tiers fresh
-temporary directories. This prevents existing cross-project episodes from
-entering the example. Nouc still seeds those directories with its bundled
-engineering rules; their presence is not a record of failures in this run.
-The script refuses to overwrite an existing output directory:
+The script reads only `sample_bundle/quarterly_financials.csv`, disables `.env`
+loading, forces `NOUC_DEFAULT_LLM_MODEL=offline`, and refuses to overwrite an
+existing output directory:
 
 ```bash
 uv run python examples/offline_walkthrough.py --output dist/public-example-rerun
+uv run python examples/offline_walkthrough.py --output dist/public-example-fast --skip-export
 ```
 
-The default output is `dist/public-example/`. A successful run checks:
+The default output is `dist/public-example/`. A successful run verifies:
 
-| Figure | Expected result |
-| --- | ---: |
-| Input rows | 6 |
-| Sum of synthetic revenue | 691,900 |
-| Sum of synthetic operating cost | 252,100 |
+| Figure | Baseline (`0%`) | Downside (`-10%`) | Upside (`+10%`) |
+| --- | ---: | ---: | ---: |
+| Input rows (`scalable=False`) | `6` | `6` | `6` |
+| Sum of synthetic revenue (`scalable=True`) | `691,900` | `622,710` | `761,090` |
+| Sum of synthetic operating cost (`scalable=True`) | `252,100` | `226,890` | `277,310` |
 
-The teaching amounts use USD. The CSV names these columns `revenue` and
-`operating_cost`, so the generic planner currently labels their sums as `total`;
-it cannot infer USD from the CSV alone. A business implementation must supply
-units explicitly. The dataset has no encoded reporting date. Its descriptive
-mean latency does not establish a pooled percentile.
-
-The script also checks all three views, the build report, explanation audits and
-the notebook verification gate including ty. It exits nonzero if a required
-check fails. Its console summary labels browser acceptance as unverified because
-the script does not drive a browser.
+The CSV names these columns `revenue` and `operating_cost` without currency
+metadata, so the generic planner labels sums as `total`; a domain implementation
+must supply units explicitly. `latency_ms` mean is descriptive, not a pooled
+percentile.
 
 | Artifact | Purpose |
 | --- | --- |
-| `app.py` and `__marimo__/studio/` | Reactive notebook and built `main`, `audit`, `ops` projections |
-| `data/` | Ingested tables |
-| `lineage_graph.json`, `lineage_traces.json` | Source relationships and metric evidence |
-| `orchestration_report.json` | Build stages, metrics and checks |
-| `example_verification.json` | Additional verification with ty |
-| `adaptive_memory_snapshot.json` | Snapshot of the isolated example memory |
+| `app.py` | Self-contained PEP 723 Marimo 0.26+ notebook (0 `mak verifier` diagnostics) |
+| `data/*.parquet` | Normalized ingested tables |
+| `evidence/lineage_graph.json`, `evidence/lineage_traces.json`, `evidence/qa_report.json` | SHA-256 provenance DAG, metric traces, and Pointblank QA checks |
+| `recording.plan.yaml` | Declarative `marimo-export` plan (`baseline`, `downside`, `upside`) |
+| `recording/` | SHA-256 verified `marimo-export 0.3+` Recording v1 (JSON + Apache Arrow IPC) |
+| `app_offline_report.html` | Zero-CDN `file://`-openable interactive HTML viewer built from `recording/` |
+| `pipeline_report.json` | Build stage timings, warnings, verification gate, and recording metadata |
+| `example_verification.json` | Independent `nouc verify --ty --recording` report |
 
-Keep these generated artifacts local: they can contain source paths and runtime
-metadata even with synthetic inputs. See [public data](../docs/public-data.md).
+No failure-memory snapshots or `.insights/` files are created. Keep generated
+`dist/` artifacts local (see [public data](../docs/public-data.md)).
 
-## Open and exercise the existing views
+## Open natively in Marimo 0.26+ or offline HTML
 
 ```bash
-uv run nouc studio dist/public-example/app.py
+# Serve natively on Marimo 0.26+ (zero Studio build step)
+uv run nouc run dist/public-example/app.py
+
+# Edit live with --watch (compatible with `marimo pair`)
+uv run nouc edit dist/public-example/app.py
+
+# Verify the recording independently without launching Marimo
+uv run nouc verify-recording dist/public-example/recording
 ```
 
-Use the URL printed by Marimo. The launcher builds production views and passes
-`--no-sandbox` to reuse the locked project
-environment. For editing, replace `run` with `edit` and add `--watch`.
+Or open `dist/public-example/app_offline_report.html` directly in any desktop
+browser via `file://` with no Python server and no internet access.
 
-At 1440×900, then 1280×800, verify overview navigation, a sensitivity change,
-metric selection in audit, visible source/QA details, and a SQL query in operations.
-Use the displayed table name for `SELECT * FROM <table> LIMIT 3`. Confirm the
-result changes, text remains readable and required warnings stay visible.
-The generic gate does not perform these browser checks.
-
-**Existing template limitations:** the generic slider scales every numeric
-metric, including row counts, while audit traces retain baseline values. Reset
-the slider to zero when comparing displayed figures with the saved evidence.
-Main cards do not show each metric's full assumptions/caveats; inspect audit.
-Their confidence badge can fall back to 98% when the score is absent from saved
-JSON. Treat these as prototype limitations, not calibrated confidence or a
-validated business scenario. The contract example below proposes a stricter
-evidence boundary; it does not repair the existing template.
-
-## 2. Select a metric without supplying its value
+## 2. Select a metric without supplying its value (`ui_contract.py`)
 
 ```bash
 uv run python examples/ui_contract.py
-uv run python examples/ui_contract.py --traces dist/public-example/lineage_traces.json
+uv run python examples/ui_contract.py --traces dist/public-example/evidence/lineage_traces.json
 ```
 
-The first command uses an intentionally incomplete synthetic trace, with grade
-`F` and an explicit caveat. The second uses the first metric from the walkthrough.
-Both print resolved JSON, not a rendered UI.
+The first command uses an intentionally incomplete synthetic trace (grade `F`,
+`heuristic_range: null`, `uncertainty_method: "unknown"`, explicit caveat). The
+second resolves the first metric from the walkthrough's backend traces. Unknown
+components, unknown/duplicate metric IDs, extra fields, and caller-supplied
+values or grades are rejected.
 
-The proposed request format is deliberately small:
+## Multimodal synthetic fixtures
 
-```json
-{
-  "schema_version": "nouc-ui-proposal/1",
-  "cards": [
-    {"component": "metric_card", "metric_id": "synthetic_revenue"}
-  ]
-}
-```
+The `sample_bundle/`, `demo_2_clinical_biotech/`, and `demo_3_ai_infra_finops/`
+fixtures provide synthetic tabular, Markdown, and Python files for testing
+multimodal ingestion (`uv run nouc build --need "..." --input examples/sample_bundle --output dist/sample-app`).
+Their filenames and figures are synthetic teaching material.
 
-Save a proposal locally and pass `--proposal <path>`. Use an actual metric ID
-from the selected trace file when passing `--traces`. Unknown components,
-unknown/duplicate metric IDs, extra fields and caller-supplied values are rejected.
-The backend trace supplies label, value, unit, grade, range and caveats.
+## Verification recorded on 2026-12-12
 
-This is a Nouc design example inspired by component catalogs, **not OpenUI Lang
-or A2UI syntax**. It has no renderer, authentication or action executor. A real
-service must select authorized backend traces itself; accepting arbitrary caller
-trace files would not establish trustworthy evidence. See the
-[dated architecture review](../docs/openui-review-2026-10.md).
+Verified on Windows 11 with Python 3.14.7, **Marimo 0.26.1**, and
+**`marimo-export 0.3.0`** (CPU-only, no `marimo-studio` installed):
 
-## Existing multimodal fixtures
-
-The three domain bundles demonstrate readers for spreadsheets, documents,
-images, source code and Parquet. Their filenames, model names and economic or
-clinical figures are synthetic teaching material, not current factual sources.
-The generic output does not implement retention, survival analysis or FinOps
-policy from those files.
-
-To regenerate one bundle, direct generated inputs and output to ignored paths:
-
-```bash
-uv run nouc demos --demo demo_3_finops --examples-dir dist/generated-inputs --dist-dir dist/generated-studios
-```
-
-That command uses the normal CLI configuration and memory stores. Follow the
-[public-data guide](../docs/public-data.md) before sharing its artifacts; the
-isolated walkthrough is the recommended starting point for public examples.
-The `sample_bundle` methodology and pricing source illustrate document/AST
-ingestion. The walkthrough deliberately reads only the CSV.
-
-## Verification recorded on 2026-10-23
-
-Both example commands ran on Linux with Python 3.14.3, Marimo 0.25.1 and
-marimo-studio 0.3.0. Expected figures, the verification gate with ty, the full
-repository test suite and the additional privacy regression passed. That
-regression supplies a synthetic private-memory canary and an invalid caller
-`.env`, then checks that the example ignores them. Ruff, ty and Python archive
-inspection also passed. The suite reported one upstream google-genai
-deprecation warning under Python 3.14.
-
-A UI/UX specialist exercised the running overview in Chromium at 1440×900 and
-1280×800. Navigation and a real scenario change were checked: +1% changed the
-visible revenue total from 691,900 to 698,819. An external Python edit in an
-isolated copy appeared after running pending cells and retrying preview.
-See [launch validation](../docs/studio-launch.md#validation-recorded-on-2026-10-23).
-**Full business workflow acceptance remains incomplete:** these checks do not
-establish audit selection, SQL result correctness or context retention across
-every view. No browser recordings or generated app artifacts are published.
+- **Walkthrough (`--skip-export`)**: `15.85 s` internal (`19.54 s` wall), `8` files / `396,573 B`.
+- **Walkthrough (with 3-state recording + offline HTML + `ty`)**: `34.42 s` internal (`19.11 s` recording), `15` recording files / `203,994 B` (`24` files / `618,060 B` total), SHA-256 verified.
+- **`mak verifier --conseils --json` (external `marimo-agent-kit`)**: `statut: propre` (`0` errors, `0` warnings, `0` conseils; `16` cells passing `--sandbox=uv`).
+- **Live desktop Chromium (`1440×900` & `1280×800`, `--disable-gpu`)**: `0` console errors, `0` page errors, `0` horizontal overflow (`scrollWidth == innerWidth`), `+10%` slider updated revenue `691,900` → `761,090` while row count stayed `6 rows`, Lineage & quality tab rendered Mermaid SVGs + SHA-256 proof, SQL explorer displayed 6 initial rows, rejected `SELECT * FROM read_csv('secret.csv')` with `Query rejected or failed`, and stayed on the SQL tab after editing.
+- **Offline HTML (`file://` in Chromium with external network blocked)**: `0` external requests, `0` console/page errors, `0` overflow, interactive `<select>` switched cleanly across `baseline` (`691,900`), `upside` (`761,090`), and `downside` (`622,710`) with `6 rows` invariant.
+- **Not tested**: Linux/macOS runs (delegated to PR CI), GPU workloads, optional `[llm]` API calls, and `@marimo-team/marimo-export` npm viewer. See [December 2026 Redesign ADR](../docs/redesign-2026-12.md).

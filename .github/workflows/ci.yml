@@ -52,22 +52,19 @@ jobs:
         run: uv run ty check src tests scripts examples/offline_walkthrough.py examples/ui_contract.py
 
       - name: Run Pytest Suite
-        run: uv run pytest -v --basetemp "${{ runner.temp }}/nouc-tests"
+        run: uv run pytest -v
 
-      - name: Verify End-to-End CLI Build & RLVR Gate
+      - name: Verify End-to-End CLI Build, Verification Gate & marimo-export Recording
         env:
-          INSIGHTS_DEFAULT_LLM_MODEL: offline
-          INSIGHTS_LOCAL_MEMORY_DIR: dist/ci-memory/local
-          INSIGHTS_GLOBAL_MEMORY_DIR: dist/ci-memory/global
+          NOUC_DEFAULT_LLM_MODEL: offline
         run: |
-          uv run nouc build --need "CI verification build with full lineage" --input examples/sample_bundle --output dist/ci_studio
-          uv run nouc verify dist/ci_studio/app.py --ty
+          uv run nouc build --need "CI verification build with full lineage" --input examples/sample_bundle --output dist/ci_analysis --export --offline-html --ty
+          uv run nouc verify dist/ci_analysis/app.py --ty --recording dist/ci_analysis/recording
 
       - name: Verify public offline examples
         run: |
           uv run python examples/offline_walkthrough.py
-          uv run python examples/ui_contract.py --traces dist/public-example/lineage_traces.json
-          uv run nouc studio dist/public-example/app.py --check
+          uv run python examples/ui_contract.py --traces dist/public-example/evidence/lineage_traces.json
 
       - name: Build and validate Git-versioned distributions
         if: matrix.os == 'ubuntu-24.04' && matrix.python-version == '3.12'

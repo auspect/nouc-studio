@@ -1,20 +1,18 @@
-"""Verification, Zero-Blind-Trust Grounding, Monty Sandbox, Pointblank QA, and Epistemic Auditing."""
+"""Verification gate, Monty sandbox, Pointblank QA, disclosure audit, and live symbol introspection."""
 
-from nouc_studio.verification.deepeval_auditor import (
-    EpistemicAuditReport,
-    audit_metric_explanation,
-)
-from nouc_studio.verification.doc_verifier import (
-    DeepWikiClient,
-    SymbolVerificationResult,
-    load_installed_marimo_studio_skill_reference,
-    verify_live_python_symbol,
+from nouc_studio.verification.disclosure import (
+    DisclosureAuditReport,
+    audit_explanation_disclosure,
 )
 from nouc_studio.verification.gate import (
     GateCheckResult,
     VerificationGate,
+    VerificationStage,
     VerificationSuiteReport,
-    validate_marimo_reactive_dag,
+)
+from nouc_studio.verification.introspection import (
+    SymbolVerificationResult,
+    verify_live_python_symbol,
 )
 from nouc_studio.verification.monty_sandbox import (
     MontyExecutionResult,
@@ -26,18 +24,16 @@ from nouc_studio.verification.pointblank_qa import (
 )
 
 __all__ = [
-    "DeepWikiClient",
-    "EpistemicAuditReport",
+    "DisclosureAuditReport",
     "GateCheckResult",
     "MontyExecutionResult",
     "MontySandboxRunner",
     "PointblankValidationReport",
     "SymbolVerificationResult",
     "VerificationGate",
+    "VerificationStage",
     "VerificationSuiteReport",
-    "audit_metric_explanation",
-    "load_installed_marimo_studio_skill_reference",
+    "audit_explanation_disclosure",
     "run_pointblank_validation",
-    "validate_marimo_reactive_dag",
     "verify_live_python_symbol",
 ]

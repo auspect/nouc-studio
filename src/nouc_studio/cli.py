@@ -1,10 +1,10 @@
-"""Command-Line Interface (`nouc`) for the Nouc Studio Multi-Agent Marimo Studio System."""
+"""Command-Line Interface (`nouc`) for Nouc Studio (Marimo 0.26+ & marimo-export 0.3+)."""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
-import sys
 from pathlib import Path
 from typing import Annotated
 
@@ -13,20 +13,24 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 
-from nouc_studio.agents.orchestrator import MultiAgentOrchestrator
-from nouc_studio.config import InsightsConfig
-from nouc_studio.memory.models import FailureStage
-from nouc_studio.memory.store import AdaptiveMemoryStore
-from nouc_studio.verification.doc_verifier import (
-    DeepWikiClient,
-    load_installed_marimo_studio_skill_reference,
-    verify_live_python_symbol,
+from nouc_studio.config import NoucConfig
+from nouc_studio.export.recorder import (
+    record_notebook_states,
+    verify_recording,
 )
+from nouc_studio.notebook.runner import (
+    NotebookLaunchError,
+    export_static_html,
+    marimo_server_command,
+)
+from nouc_studio.pipeline.runner import AnalysisPipeline, EmptyIngestionError
+from nouc_studio.studio_adapter import check_studio_availability, prepare_optional_studio
 from nouc_studio.verification.gate import VerificationGate
+from nouc_studio.verification.introspection import verify_live_python_symbol
 
 app = typer.Typer(
     name="nouc",
-    help="Nouc Studio: Self-evolving multi-agent system using Marimo & Monty sandboxes to build auditable, multi-view Marimo Studio apps.",
+    help="Nouc Studio: Auditable analysis & evidence compiler on Marimo 0.26+ with marimo-export.",
     no_args_is_help=True,
 )
 console = Console()
@@ -37,7 +41,9 @@ def init_command(
     project_dir: Annotated[
         Path, typer.Argument(help="Project to configure; defaults to the current directory.")
     ] = Path("."),
-    agent: Annotated[str, typer.Option("--agent", help="Coding agent: copilot.")] = "copilot",
+    agent: Annotated[
+        str, typer.Option("--agent", help="Agent layout: 'copilot' (AGENTS.md + .github + skills) or 'agents' (AGENTS.md + skills).")
+    ] = "copilot",
     dry_run: Annotated[
         bool, typer.Option("--dry-run", help="Inspect planned files without creating directories or files.")
     ] = False,
@@ -45,7 +51,7 @@ def init_command(
         bool, typer.Option("--overwrite", help="Replace conflicting files, keeping local backups first.")
     ] = False,
 ) -> None:
-    """Install bundled Copilot instructions and skills in a consumer project."""
+    """Install bundled agent instructions and skills in a consumer project."""
     from nouc_studio.bootstrap import BootstrapError, initialize_project
 
     try:
@@ -55,7 +61,7 @@ def init_command(
     except (BootstrapError, OSError, ValueError) as exc:
         console.print(f"Setup stopped: {exc}", markup=False)
         raise typer.Exit(code=1) from exc
-    table = Table(title="Copilot setup preview" if dry_run else "Copilot project setup")
+    table = Table(title=f"{agent} setup preview" if dry_run else f"{agent} project setup")
     table.add_column("Action")
     table.add_column("Project file")
     for entry in result.files:
@@ -65,10 +71,6 @@ def init_command(
         console.print(f"{'Planned backups' if dry_run else 'Backups'}: {result.backup_dir}", markup=False)
     if not dry_run:
         console.print(f"Project: {result.project_dir}", markup=False)
-        console.print(
-            "Open this folder in VS Code, select the Nouc Studio Copilot agent, "
-            "and describe your application. Reload the VS Code window if the agent is not listed."
-        )
         console.print(
             "Consumer checks: uv run ruff check <your source paths>; "
             "uv run ty check <your source paths>; uv run pytest -v. "
@@ -80,114 +82,201 @@ def init_command(
 @app.command("build")
 def build_command(
     need: Annotated[
-        str,
-        typer.Option("--need", "-n", help="Expressed user need or analytical objective."),
+        str, typer.Option("--need", "-n", help="Expressed user need or analytical objective.")
     ],
     inputs: Annotated[
         list[Path],
-        typer.Option("--input", "-i", help="Input files or directories (Excel, PDF, DOCX, PPTX, MD, TXT, Images, Code)."),
+        typer.Option("--input", "-i", help="Input files or directories (CSV, Excel, Parquet, PDF, DOCX, PPTX, MD, Code)."),
     ],
     output_dir: Annotated[
-        Path,
-        typer.Option("--output", "-o", help="Output directory for the generated Marimo Studio application."),
-    ] = Path("dist/studio_app"),
+        Path, typer.Option("--output", "-o", help="Output directory for the generated Marimo 0.26+ app and evidence.")
+    ] = Path("dist/analysis_app"),
     title: Annotated[
-        str,
-        typer.Option("--title", "-t", help="Application title."),
-    ] = "Nouc Studio Application",
+        str, typer.Option("--title", "-t", help="Application title.")
+    ] = "Nouc Analysis Notebook",
+    export: Annotated[
+        bool, typer.Option("--export", help="Also capture a verified multi-state recording via marimo-export.")
+    ] = False,
+    offline_html: Annotated[
+        bool, typer.Option("--offline-html", help="With --export, render a zero-CDN file:// interactive HTML report.")
+    ] = False,
+    run_ty: Annotated[bool, typer.Option("--ty", help="Include ty typecheck in verification.")] = False,
+    run_mak: Annotated[bool, typer.Option("--mak", help="Run external `mak verifier` when available.")] = False,
+    allow_demo_fallback: Annotated[
+        bool, typer.Option("--allow-demo-fallback", help="Explicitly allow synthetic fallback data if inputs are empty.")
+    ] = False,
 ) -> None:
-    """Run the 5-agent DAG pipeline to ingest files, compute lineage + uncertainty, verify in sandboxes, and build a Marimo Studio app."""
-    cfg = InsightsConfig()
-    orchestrator = MultiAgentOrchestrator(config=cfg)
+    """Run the deterministic 5-stage analysis pipeline on Marimo 0.26+."""
+    cfg = NoucConfig()
+    pipeline = AnalysisPipeline(config=cfg)
 
     console.print(
         Panel.fit(
-            f"[bold indigo]Nouc Studio Multi-Agent Pipeline[/bold indigo]\n"
             f"[bold]Objective:[/bold] {need}\n"
             f"[bold]Inputs:[/bold] {[str(p) for p in inputs]}\n"
             f"[bold]Output Directory:[/bold] {output_dir}",
-            title="Starting Nouc Studio Build",
+            title="Nouc Studio Build (Marimo 0.26+)",
         )
     )
 
-    with console.status("Starting agents...") as status:
-        report = orchestrator.run_pipeline(
-            user_need=need,
-            input_paths=inputs,
-            output_dir=output_dir,
-            app_title=title,
-            on_step=lambda agent_id, role: status.update(f"[cyan]{agent_id}[/cyan]: {role}"),
-        )
+    try:
+        with console.status("Running pipeline...") as status:
+            report = pipeline.run(
+                user_need=need,
+                input_paths=inputs,
+                output_dir=output_dir,
+                app_title=title,
+                allow_demo_fallback=allow_demo_fallback,
+                run_ty=run_ty,
+                run_mak=run_mak,
+                export_recording=export,
+                render_offline_html=offline_html,
+                on_stage=lambda stage_id, label: status.update(f"[cyan]{stage_id}[/cyan]: {label}"),
+            )
+    except (EmptyIngestionError, RuntimeError, ValueError) as exc:
+        console.print(f"Build stopped: {exc}", markup=False)
+        raise typer.Exit(code=1) from exc
 
-    tel_table = Table(title="Multi-Agent DAG Execution Telemetry")
-    tel_table.add_column("Agent ID", style="cyan")
-    tel_table.add_column("Role", style="white")
-    tel_table.add_column("Status", style="green")
-    tel_table.add_column("Duration (ms)", justify="right")
-    tel_table.add_column("Summary")
-    for step in report.agent_telemetry:
-        tel_table.add_row(step.agent_id, step.role, step.status, f"{step.duration_ms:.1f}", step.summary)
-    console.print(tel_table)
+    stage_table = Table(title="Pipeline Execution Telemetry")
+    stage_table.add_column("Stage", style="cyan")
+    stage_table.add_column("Status")
+    stage_table.add_column("Duration (ms)", justify="right")
+    stage_table.add_column("Summary")
+    for step in report.stage_telemetry:
+        stage_table.add_row(step.stage_id, step.status, f"{step.duration_ms:.1f}", step.summary)
+    console.print(stage_table)
 
-    kpi_table = Table(title="Audited Metrics, Lineage & Epistemic Uncertainty")
+    kpi_table = Table(title="Computed Metrics, Lineage & Heuristic Uncertainty")
     kpi_table.add_column("Metric ID", style="cyan")
     kpi_table.add_column("Label")
     kpi_table.add_column("Value", justify="right", style="bold")
-    kpi_table.add_column("Trust Grade", justify="center")
-    kpi_table.add_column("Uncertainty (±%)", justify="right")
-    kpi_table.add_column("Heuristic range", justify="right")
+    kpi_table.add_column("Grade", justify="center")
+    kpi_table.add_column("Method")
+    kpi_table.add_column("Heuristic Range", justify="right")
     for trace in report.traces:
         u = trace.propagated_uncertainty
-        ci_str = f"[{u.confidence_interval_95[0]}, {u.confidence_interval_95[1]}]" if u.confidence_interval_95 else "N/A"
+        rng_str = f"[{u.heuristic_range[0]}, {u.heuristic_range[1]}]" if u.heuristic_range else "Unknown"
         kpi_table.add_row(
             trace.metric_node.node_id,
             trace.metric_node.label,
             f"{trace.metric_node.value_preview} {trace.metric_node.unit or ''}".strip(),
             u.trust_grade.value,
-            f"±{u.epistemic_uncertainty_pct:.2f}%",
-            ci_str,
+            u.uncertainty_method,
+            rng_str,
         )
     console.print(kpi_table)
 
-    view_table = Table(title="Generated & Statically Validated Marimo Studio Views")
-    view_table.add_column("View Name", style="magenta")
-    view_table.add_column("Revision")
-    view_table.add_column("Validation Passed", justify="center")
-    view_table.add_column("Root Path")
-    for v in report.studio_bundle.views:
-        view_table.add_row(
-            v.view_name,
-            v.build_revision[:16],
-            "PASS" if v.validation_passed else "FAIL",
-            v.root_dir,
-        )
-    console.print(view_table)
+    for warning in report.warnings:
+        console.print(f"Warning: {warning}", markup=False)
 
-    failures = []
-    if not report.verification_report.all_passed:
-        failures.append("notebook verification")
-    if any(not view.validation_passed for view in report.studio_bundle.views):
-        failures.append("Studio view validation")
-    if any(not qa.all_passed for qa in report.pointblank_reports):
-        failures.append("data QA")
-    if any(not audit.passed for audit in report.epistemic_audits):
-        failures.append("explanation audit")
-    if failures:
-        console.print(f"Build verification failed: {', '.join(failures)}.", markup=False)
+    if not report.all_passed:
+        console.print("Build verification failed.", markup=False)
         console.print(
-            f"Inspect {output_dir / 'orchestration_report.json'} and run "
-            f'nouc verify "{report.studio_bundle.notebook_path}" --ty.', markup=False,
+            f"Inspect {output_dir / 'pipeline_report.json'} and run "
+            f'nouc verify "{report.notebook_bundle.notebook_path}" --ty.',
+            markup=False,
         )
         raise typer.Exit(code=1)
 
+    lines = [
+        "[bold green]Build and verification gates passed.[/bold green]",
+        f"- Notebook: [cyan]{report.notebook_bundle.notebook_path}[/cyan]",
+        f"- Lineage DAG ({report.lineage_node_count} nodes, {report.lineage_edge_count} edges): [cyan]{report.notebook_bundle.lineage_json_path}[/cyan]",
+        f"- Run App (Marimo 0.26+): [bold yellow]{report.notebook_bundle.launch_run_command}[/bold yellow]",
+        f"- Edit / Pair: [bold yellow]{report.notebook_bundle.launch_edit_command}[/bold yellow]",
+        f"- Lightweight Recording: [bold yellow]{report.notebook_bundle.export_recording_command}[/bold yellow]",
+    ]
+    if report.recording_report is not None:
+        lines.append(
+            f"- Verified Recording ({len(report.recording_report.states)} states, "
+            f"{report.recording_report.total_bytes} B): [cyan]{report.recording_report.output_dir}[/cyan]"
+        )
+    console.print(Panel.fit("\n".join(lines), title="Nouc Analysis App"))
+
+
+@app.command("run")
+def run_command(
+    notebook: Annotated[
+        Path, typer.Argument(help="Notebook path (default app.py).", envvar="NOUC_NOTEBOOK")
+    ] = Path("app.py"),
+    headless: Annotated[bool, typer.Option("--headless", help="Start without opening a browser.")] = False,
+    port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
+    no_token: Annotated[bool, typer.Option("--no-token", help="Disable auth token for local automation.")] = False,
+) -> None:
+    """Serve the generated notebook natively on Marimo 0.26+ (no Studio build step)."""
+    try:
+        command = marimo_server_command(notebook, edit=False, headless=headless, port=port, no_token=no_token)
+    except NotebookLaunchError as exc:
+        console.print(f"Run stopped: {exc}", markup=False)
+        raise typer.Exit(code=1) from exc
+    env = {**os.environ, "MARIMO_SERVER_SKIP_UPDATE_CHECK": "1"}
+    result = subprocess.run(command, check=False, env=env)
+    raise typer.Exit(code=result.returncode)
+
+
+@app.command("edit")
+def edit_command(
+    notebook: Annotated[
+        Path, typer.Argument(help="Notebook path (default app.py).", envvar="NOUC_NOTEBOOK")
+    ] = Path("app.py"),
+    headless: Annotated[bool, typer.Option("--headless", help="Start without opening a browser.")] = False,
+    port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
+    no_token: Annotated[bool, typer.Option("--no-token", help="Disable auth token for local `marimo pair`.")] = False,
+) -> None:
+    """Open the notebook in Marimo 0.26+ editor with --watch (compatible with `marimo pair`)."""
+    try:
+        command = marimo_server_command(notebook, edit=True, headless=headless, port=port, no_token=no_token)
+    except NotebookLaunchError as exc:
+        console.print(f"Edit stopped: {exc}", markup=False)
+        raise typer.Exit(code=1) from exc
+    env = {**os.environ, "MARIMO_SERVER_SKIP_UPDATE_CHECK": "1"}
+    result = subprocess.run(command, check=False, env=env)
+    raise typer.Exit(code=result.returncode)
+
+
+@app.command("export")
+def export_command(
+    notebook: Annotated[Path, typer.Argument(help="Path to the Marimo 0.26+ notebook (.py).")],
+    output: Annotated[Path, typer.Option("--output", "-o", help="Destination directory (recording) or HTML file.")] = Path("dist/recording"),
+    plan: Annotated[Path | None, typer.Option("--plan", help="Path to marimo-export plan YAML.")] = None,
+    fmt: Annotated[str, typer.Option("--format", "-f", help="Export format: 'recording' (marimo-export 0.3+) or 'html' (marimo export html).")] = "recording",
+    replace: Annotated[bool, typer.Option("--replace", help="Replace an existing recording directory.")] = False,
+    offline_html: Annotated[bool, typer.Option("--offline-html", help="Also emit a zero-CDN interactive file:// HTML viewer from the recording.")] = False,
+) -> None:
+    """Export verified multi-state recordings (`marimo-export 0.3+`) or static HTML snapshots."""
+    if fmt == "html":
+        try:
+            dest = export_static_html(notebook, output)
+        except NotebookLaunchError as exc:
+            console.print(f"Export failed: {exc}", markup=False)
+            raise typer.Exit(code=1) from exc
+        console.print(f"Exported static HTML snapshot: {dest}", markup=False)
+        return
+
+    if fmt != "recording":
+        console.print(f"Unsupported --format '{fmt}'. Choose 'recording' or 'html'.", markup=False)
+        raise typer.Exit(code=1)
+
+    try:
+        rep = record_notebook_states(
+            notebook,
+            output,
+            plan_path=plan,
+            replace=replace,
+            render_offline_html=offline_html,
+        )
+    except Exception as exc:
+        console.print(f"Recording export failed: {exc}", markup=False)
+        raise typer.Exit(code=1) from exc
+
     console.print(
         Panel.fit(
-            f"[bold green]Build checks passed; browser acceptance remains required.[/bold green]\n"
-            f"- Notebook: [cyan]{report.studio_bundle.notebook_path}[/cyan]\n"
-            f"- Lineage Graph ({report.lineage_node_count} nodes, {report.lineage_edge_count} edges): [cyan]{report.studio_bundle.lineage_json_path}[/cyan]\n"
-            f"- Launch Studio Editor: [bold yellow]{report.studio_bundle.launch_edit_command}[/bold yellow]\n"
-            f"- Launch Studio App: [bold yellow]{report.studio_bundle.launch_run_command}[/bold yellow]",
-            title="Marimo Studio Application",
+            f"[bold green]Verified marimo-export Recording v1[/bold green]\n"
+            f"- Output: [cyan]{rep.output_dir}[/cyan]\n"
+            f"- States ({len(rep.states)}): {', '.join(rep.states)} (default={rep.default_state})\n"
+            f"- Footprint: {rep.file_count} files, {rep.total_bytes} bytes ({rep.duration_seconds}s)"
+            + (f"\n- Offline HTML Viewer: [cyan]{rep.offline_html_path}[/cyan]" if rep.offline_html_path else ""),
+            title="marimo-export 0.3+",
         )
     )
 
@@ -195,303 +284,104 @@ def build_command(
 @app.command("verify")
 def verify_command(
     notebook: Annotated[Path, typer.Argument(help="Path to the Marimo notebook (.py) to verify.")],
-    run_ty: Annotated[bool, typer.Option("--ty", help="Also run ty typecheck on the notebook.")] = False,
+    run_ty: Annotated[bool, typer.Option("--ty", help="Run ty typecheck.")] = False,
+    run_mak: Annotated[bool, typer.Option("--mak", help="Run external `mak verifier` when on PATH.")] = False,
+    recording: Annotated[Path | None, typer.Option("--recording", help="Also verify a marimo-export recording directory.")] = None,
 ) -> None:
-    """Run the RLVR Verification Gate (Marimo Reactive DAG + Ruff + Monty Sandbox + optional Ty) on a notebook."""
-    cfg = InsightsConfig()
-    memory = AdaptiveMemoryStore(cfg.local_memory_dir, cfg.global_memory_dir)
-    gate = VerificationGate(memory=memory, cwd=cfg.project_root)
-
+    """Run deterministic checks: marimo check --strict, isolated marimo export session, ruff, optional ty/mak/recording."""
+    cfg = NoucConfig()
+    gate = VerificationGate(cwd=cfg.project_root, monty_timeout_secs=cfg.monty_timeout_ms / 1000.0)
     report = gate.verify_notebook(
         notebook,
-        monty_assertions=["1 + 1 == 2"],
         run_ty=run_ty,
+        run_session=True,
+        run_mak=run_mak,
+        recording_dir=recording,
     )
     tbl = Table(title=f"Verification Gate Report: {notebook.name}")
     tbl.add_column("Stage", style="cyan")
-    tbl.add_column("Passed")
-    tbl.add_column("Diagnostics / Remedies")
+    tbl.add_column("Status")
+    tbl.add_column("Duration (ms)", justify="right")
+    tbl.add_column("Diagnostics")
     for chk in report.checks:
-        status = "[green]PASS[/green]" if chk.passed else "[red]FAIL[/red]"
+        status = "[yellow]SKIP[/yellow]" if chk.skipped else ("[green]PASS[/green]" if chk.passed else "[red]FAIL[/red]")
         detail = "; ".join(chk.diagnostics[:3]) if chk.diagnostics else "Clean"
-        if chk.matched_memory_remedies:
-            detail += f" | Memory Fix: {chk.matched_memory_remedies[0].verified_fix_description}"
-        tbl.add_row(chk.stage.value, status, detail)
+        tbl.add_row(chk.stage.value, status, f"{chk.duration_ms:.1f}", detail)
     console.print(tbl)
     if not report.all_passed:
         raise typer.Exit(code=1)
 
 
-@app.command("memory")
-def memory_command(
-    action: Annotated[
-        str,
-        typer.Argument(help="Action: 'list', 'rules', 'sync', or 'record'."),
-    ] = "list",
-    query: Annotated[
-        str | None,
-        typer.Option("--query", "-q", help="Search error signature or library."),
-    ] = None,
-    library: Annotated[
-        str,
-        typer.Option("--library", "-l", help="Library name when recording a failure."),
-    ] = "marimo",
-    error_message: Annotated[
-        str | None,
-        typer.Option("--error", "-e", help="Error message when recording a failure."),
-    ] = None,
-    fix: Annotated[
-        str | None,
-        typer.Option("--fix", "-f", help="Verified fix description when recording."),
-    ] = None,
-    rule: Annotated[
-        str | None,
-        typer.Option("--rule", "-r", help="Prevention rule when recording."),
-    ] = None,
+@app.command("verify-recording")
+def verify_recording_command(
+    recording_dir: Annotated[Path, typer.Argument(help="Path to a marimo-export Recording v1 directory.")],
 ) -> None:
-    """Inspect, query, sync, or record episodes in the Local + Global Cross-Project Adaptive Memory."""
-    cfg = InsightsConfig()
-    store = AdaptiveMemoryStore(cfg.local_memory_dir, cfg.global_memory_dir)
-
-    if action == "sync":
-        synced = store.sync_from_global()
-        console.print(f"[green]Synced {synced} verified episodes from Global Memory ({cfg.global_memory_dir}).[/green]")
-        return
-
-    if action == "record":
-        if not error_message or not fix or not rule:
-            console.print("[red]--error, --fix, and --rule are required for 'record'.[/red]")
-            raise typer.Exit(code=1)
-        ep = store.record_failure_and_fix(
-            stage=FailureStage.RUNTIME_EXECUTION,
-            library=library,
-            error_type="RecordedError",
-            error_message=error_message,
-            root_cause=error_message,
-            verified_fix_description=fix,
-            prevention_rule=rule,
-            verified=True,
-            promote_to_global=True,
-        )
-        console.print(f"[green]Recorded & promoted episode {ep.episode_id} to local + global memory.[/green]")
-        return
-
-    if action == "rules":
-        for r in store.get_prevention_rules_for_prompt():
-            console.print(f"• {r}")
-        return
-
-    episodes = (
-        store.find_similar_failures(query)
-        if query
-        else store.list_episodes(include_global=True)
-    )
-    tbl = Table(title=f"Adaptive Failure/Fix Memory ({len(episodes)} episodes)")
-    tbl.add_column("ID", style="cyan")
-    tbl.add_column("Library", style="magenta")
-    tbl.add_column("Stage")
-    tbl.add_column("Hits", justify="right")
-    tbl.add_column("Error Type")
-    tbl.add_column("Prevention Rule")
-    for ep in episodes:
-        tbl.add_row(
-            ep.episode_id,
-            ep.library,
-            ep.stage.value,
-            str(ep.hit_count),
-            ep.error_type,
-            ep.prevention_rule,
-        )
-    console.print(tbl)
+    """Cryptographically verify a `marimo-export` recording directory without launching Marimo."""
+    ok, detail = verify_recording(recording_dir)
+    console.print(detail, markup=False)
+    if not ok:
+        raise typer.Exit(code=1)
 
 
 @app.command("ground")
 def ground_command(
-    module_name: Annotated[str, typer.Option("--module", "-m", help="Python module to introspect live.")] = "marimo_studio",
+    module_name: Annotated[str, typer.Option("--module", "-m", help="Python module to introspect live.")] = "marimo_export",
     symbol_path: Annotated[str, typer.Option("--symbol", "-s", help="Dot-separated symbol path.")] = "",
-    repo: Annotated[str | None, typer.Option("--repo", help="Optional GitHub repo to query via DeepWiki MCP.")] = None,
-    question: Annotated[str | None, typer.Option("--question", help="Question for DeepWiki MCP.")] = None,
 ) -> None:
-    """Zero-Blind-Trust live runtime introspection and DeepWiki / agent-plugin documentation lookup."""
+    """Zero-Blind-Trust live Python symbol introspection in the installed environment."""
     res = verify_live_python_symbol(module_name, symbol_path)
     console.print(Panel.fit(res.model_dump_json(indent=2), title=f"Live Symbol Introspection: {module_name}.{symbol_path}"))
-
-    if module_name == "marimo_studio" and not symbol_path:
-        ref = load_installed_marimo_studio_skill_reference("projections.md")
-        console.print(Panel.fit(ref[:1000] + "\n...", title="Installed marimo-studio Skill Reference (projections.md)"))
-
-    if repo and question:
-        client = DeepWikiClient()
-        dw = client.ask_repo_question(repo, question)
-        console.print(Panel.fit(str(dw)[:1200], title=f"DeepWiki MCP ({repo})"))
+    if not res.exists:
+        raise typer.Exit(code=1)
 
 
 @app.command("models")
 def models_command() -> None:
-    """Inspect active LLM model, Local/Self-Hosted AI endpoints, API keys, and Coding Agent integration status."""
-    import os
-
-    cfg = InsightsConfig()
+    """Inspect active runtime mode, optional [llm] config, and bundled agent files."""
+    cfg = NoucConfig()
     status = cfg.apply_llm_environment()
+    studio_status = check_studio_availability()
 
-    tbl = Table(title="Nouc Studio Model & Coding Agent Configuration")
-    tbl.add_column("Setting / Integration", style="cyan")
-    tbl.add_column("Active Value / Status", style="green")
-    tbl.add_column("How to Configure (.env or Environment)", style="white")
-
+    tbl = Table(title="Nouc Studio Configuration")
+    tbl.add_column("Setting", style="cyan")
+    tbl.add_column("Value / Status", style="green")
+    tbl.add_column("Notes", style="white")
+    tbl.add_row("Runtime Mode", status["mode"], "Offline deterministic by default (NOUC_DEFAULT_LLM_MODEL)")
+    tbl.add_row("Model ID", status["model"], "Optional [llm] extra required for non-offline models")
+    tbl.add_row("Marimo Version", studio_status.marimo_version or "unknown", "Core backend (>=0.26.1)")
     tbl.add_row(
-        "Active Runtime Mode",
-        status["mode"],
-        "Auto-detected from INSIGHTS_DEFAULT_LLM_MODEL, INSIGHTS_LLM_BASE_URL, and API keys",
+        "Optional marimo-studio",
+        f"installed ({studio_status.studio_version})" if studio_status.installed else "not installed (optional)",
+        "Never required by core; decoupled from Marimo 0.26+",
     )
-    tbl.add_row(
-        "Default Model ID",
-        status["model"],
-        "INSIGHTS_DEFAULT_LLM_MODEL (e.g. google:gemini-3.8-flash, google:gemini-4-argon, anthropic:claude-sonnet-5-5, openai:gpt-6-sol, ollama:qwen3-coder:30b)",
-    )
-    tbl.add_row(
-        "Custom Base URL",
-        status["endpoint"],
-        "INSIGHTS_LLM_BASE_URL (e.g. http://localhost:11434/v1 for Ollama, http://localhost:8000/v1 for vLLM)",
-    )
-
-    for key_name, provider_desc in [
-        ("GEMINI_API_KEY", "Google Gemini Developer API (google-genai)"),
-        ("GOOGLE_API_KEY", "Google Gemini / Vertex AI fallback key"),
-        ("ANTHROPIC_API_KEY", "Anthropic Claude API"),
-        ("OPENAI_API_KEY", "OpenAI or Self-Hosted vLLM / LM Studio / llama.cpp"),
-        ("GITHUB_TOKEN", "GitHub Copilot / GitHub Models (https://models.github.ai/inference)"),
-    ]:
-        present = "[bold green]SET[/bold green]" if os.environ.get(key_name) else "[dim]not set[/dim]"
-        tbl.add_row(f"Env: {key_name}", present, provider_desc)
-
-    from nouc_studio.bootstrap import SKILL_NAMES
-
-    for agent_file, desc in [
-        (".github/copilot-instructions.md", "GitHub Copilot repository instructions"),
-        (".github/agents/nouc-studio.agent.md", "Nouc Studio custom Copilot agent"),
-        ("AGENTS.md", "Universal Coding Agent instructions (Copilot, Claude Code, Cursor, Antigravity)"),
-        *((f"skills/{name}/SKILL.md", "Specialized Nouc Studio agent skill") for name in SKILL_NAMES),
-    ]:
-        exists = (cfg.project_root / agent_file).exists()
-        tbl.add_row(f"Agent Config: {agent_file}", "[bold green]READY[/bold green]" if exists else "[yellow]MISSING[/yellow]", desc)
-
     console.print(tbl)
-
-
-@app.command("demos")
-def demos_command(
-    demo: Annotated[
-        str,
-        typer.Option(
-            "--demo",
-            "-d",
-            help="Demo to build & verify: 'all', 'demo_1_saas', 'demo_2_clinical', or 'demo_3_finops'.",
-        ),
-    ] = "all",
-    examples_dir: Annotated[
-        Path,
-        typer.Option("--examples-dir", help="Directory where multimodal demo inputs are generated."),
-    ] = Path("examples"),
-    dist_dir: Annotated[
-        Path,
-        typer.Option("--dist-dir", help="Output directory for generated Marimo Studio applications."),
-    ] = Path("dist"),
-) -> None:
-    """Build and verify the 3 realistic End-to-End multimodal Marimo Studio demos (SaaS M&A, Clinical Biotech, AI Infra FinOps)."""
-    from nouc_studio.demos import build_and_verify_all_demos
-
-    summaries = build_and_verify_all_demos(
-        examples_root=examples_dir,
-        dist_root=dist_dir,
-        selected_demo=demo,
-    )
-
-    tbl = Table(title="Realistic End-to-End Marimo Studio Demos Summary")
-    tbl.add_column("Demo ID", style="cyan")
-    tbl.add_column("Domain", style="white")
-    tbl.add_column("Files", justify="right")
-    tbl.add_column("Polars Tables", justify="right")
-    tbl.add_column("AST Symbols", justify="right")
-    tbl.add_column("DAG (N/E)", justify="right")
-    tbl.add_column("Metrics", justify="right")
-    tbl.add_column("Studio Views", justify="center", style="magenta")
-    tbl.add_column("RLVR Gate", justify="center")
-    tbl.add_column("Notebook Path", style="green")
-
-    for s in summaries:
-        gate_str = "[bold green]PASS[/bold green]" if s.verification_passed else "[bold red]FAIL[/bold red]"
-        tbl.add_row(
-            s.demo_id,
-            s.domain,
-            str(s.ingested_files_count),
-            str(s.tabular_tables_count),
-            str(s.ast_symbols_count),
-            f"{s.lineage_nodes_count}/{s.lineage_edges_count}",
-            str(s.audited_metrics_count),
-            ", ".join(s.studio_views),
-            gate_str,
-            s.notebook_path,
-        )
-
-    console.print(tbl)
-    if any(not s.verification_passed for s in summaries):
-        raise typer.Exit(code=1)
 
 
 @app.command("studio")
 def studio_command(
-    notebook: Annotated[
-        Path, typer.Argument(help="Studio notebook path (normally app.py).", envvar="NOUC_STUDIO_NOTEBOOK"),
-    ] = Path("app.py"),
-    edit: Annotated[bool, typer.Option("--edit", help="Open the editor and watch external Python edits.")] = False,
-    check: Annotated[
-        bool, typer.Option("--check", help="Build and validate by executing notebook Python; do not start a server."),
-    ] = False,
-    headless: Annotated[bool, typer.Option("--headless", help="Start the server without opening a browser.")] = False,
-    port: Annotated[int | None, typer.Option("--port", min=1, max=65535)] = None,
-    runtime_timeout: Annotated[
-        float, typer.Option("--runtime-timeout", min=1, help="Seconds per runtime validation (--check)."),
-    ] = 60.0,
+    notebook: Annotated[Path, typer.Argument(help="Notebook path (default app.py).")] = Path("app.py"),
+    edit: Annotated[bool, typer.Option("--edit", help="Build development views and open editor.")] = False,
+    check: Annotated[bool, typer.Option("--check", help="Validate Studio views without starting a server.")] = False,
+    runtime_timeout: Annotated[float, typer.Option("--runtime-timeout", min=1)] = 60.0,
 ) -> None:
-    """Build the required Studio artifacts, then launch Marimo in the project environment."""
-    from nouc_studio.studio.launcher import (
-        StudioLaunchError,
-        prepare_studio,
-        studio_server_command,
-    )
-
-    notebook = notebook.resolve()
+    """Optional `marimo-studio` adapter (never required; reports compatibility when not installed)."""
+    status = check_studio_availability()
+    if not status.installed:
+        console.print(status.guidance, markup=False)
+        raise typer.Exit(code=1)
     try:
-        asyncio.run(prepare_studio(
-            notebook, edit=edit, check_runtime=check, runtime_timeout=runtime_timeout,
-            emit=lambda message: console.print(message, markup=False, soft_wrap=True),
-        ))
-    except StudioLaunchError as exc:
-        console.print(f"Studio stopped: {exc}", markup=False, soft_wrap=True)
+        results = asyncio.run(
+            prepare_optional_studio(notebook, edit=edit, check_runtime=check, runtime_timeout=runtime_timeout)
+        )
+    except RuntimeError as exc:
+        console.print(f"Optional Studio stopped: {exc}", markup=False)
         raise typer.Exit(code=1) from exc
+    for item in results:
+        console.print(f"View {item['view']} ({item['profile']}): ok={item['ok']} rev={item['revision'][:12]}", markup=False)
     if check:
-        console.print("Build and isolated Python checks passed. Live browser interaction is a separate check.")
         return
-    if edit:
-        console.print("Editor: after a Python edit, run changed cells or Run all. Building a view does not run live Python.")
-    console.print("Starting Marimo; open the local URL printed below. Stop with Ctrl+C.")
-    command = studio_server_command(notebook, edit=edit, headless=headless, port=port)
-    result = subprocess.run(command, check=False)
-    raise typer.Exit(code=result.returncode)
-
-
-@app.command("workbench")
-def workbench_command(
-    headless: Annotated[bool, typer.Option("--headless", help="Run workbench check without opening browser.")] = False,
-) -> None:
-    """Launch the interactive Meta-Workbench Marimo UI."""
-    wb_path = Path(__file__).parent / "studio" / "workbench.py"
-    if headless:
-        cmd = [sys.executable, "-m", "marimo", "check", str(wb_path)]
-    else:
-        cmd = [sys.executable, "-m", "marimo", "edit", str(wb_path), "--no-sandbox", "--watch"]
-    proc = subprocess.run(cmd, check=False)
+    command = marimo_server_command(notebook, edit=edit)
+    proc = subprocess.run(command, check=False)
     raise typer.Exit(code=proc.returncode)
 
 

@@ -248,7 +248,7 @@ def test_noncanonical_or_command_shaped_tag_is_rejected(repository: Path, tag: s
 
 def distributions(
     directory: Path, *, wheel_version: str = "1.2.3", source_version: str | None = None,
-    workbench: bool = True, wheel_extra: str | None = None, source_extra: str | None = None,
+    notebook_generator: bool = True, wheel_extra: str | None = None, source_extra: str | None = None,
     missing_wheel_resource: str | None = None, missing_source_resource: str | None = None,
     changed_wheel_resource: str | None = None,
 ) -> tuple[Path, Path]:
@@ -261,8 +261,8 @@ def distributions(
             f"nouc_studio-{wheel_version}.dist-info/METADATA",
             f"Metadata-Version: 2.4\nName: nouc-studio\nVersion: {wheel_version}\n\n",
         )
-        if workbench:
-            wheel.writestr("nouc_studio/studio/workbench.py", "# runtime workbench\n")
+        if notebook_generator:
+            wheel.writestr("nouc_studio/notebook/generator.py", "# core notebook generator\n")
         for name in COPILOT_FILES:
             if name != missing_wheel_resource:
                 content = f"# Canonical resource: {name}\n"
@@ -276,7 +276,7 @@ def distributions(
         f"{root}/PKG-INFO": (
             f"Metadata-Version: 2.4\nName: nouc-studio\nVersion: {source_version}\n\n"
         ),
-        f"{root}/src/nouc_studio/studio/workbench.py": "# runtime workbench\n",
+        f"{root}/src/nouc_studio/notebook/generator.py": "# core notebook generator\n",
         **{
             f"{root}/{name}": f"# Canonical resource: {name}\n"
             for name in COPILOT_FILES if name != missing_source_resource
@@ -328,13 +328,13 @@ def test_tag_cannot_publish_different_development_or_local_version(tmp_path: Pat
     assert "does not match distribution version" in result.stderr
 
 
-def test_runtime_workbench_must_be_in_the_wheel(tmp_path: Path) -> None:
-    distributions(tmp_path, workbench=False)
+def test_core_notebook_generator_must_be_in_the_wheel(tmp_path: Path) -> None:
+    distributions(tmp_path, notebook_generator=False)
 
     result = release("inspect", str(tmp_path))
 
     assert result.returncode != 0
-    assert "missing the runtime workbench" in result.stderr
+    assert "missing the core Marimo notebook generator" in result.stderr
 
 
 def test_unrelated_files_must_not_enter_wheel(tmp_path: Path) -> None:

@@ -1,4 +1,4 @@
-"""Unit tests for the Rustworkx Knowledge, AST & Calculation Lineage Graph and Uncertainty Propagation."""
+"""Unit tests for the Rustworkx calculation lineage DAG and honest uncertainty propagation."""
 
 from pathlib import Path
 
@@ -30,7 +30,7 @@ def test_lineage_graph_trace_and_uncertainty_propagation(tmp_path: Path) -> None
         uncertainty=UncertaintyProfile(
             extraction_confidence=0.98,
             data_completeness=0.95,
-            validation_pass_rate=1.0,
+            validation_pass_rate=None,
             epistemic_uncertainty_pct=1.5,
             caveats=["December regional adjustments pending final audit."],
         ),
@@ -94,15 +94,43 @@ def test_lineage_graph_trace_and_uncertainty_propagation(tmp_path: Path) -> None
     assert len(trace.validations) == 1
     assert len(trace.assumptions) == 1
     assert trace.propagated_uncertainty.trust_grade in (TrustGrade.A_VERIFIED, TrustGrade.B_HIGH)
-    assert trace.propagated_uncertainty.confidence_interval_95 is not None
-    low, high = trace.propagated_uncertainty.confidence_interval_95
+    assert trace.propagated_uncertainty.uncertainty_method == "quadrature_heuristic"
+    assert trace.propagated_uncertainty.heuristic_range is not None
+    low, high = trace.propagated_uncertainty.heuristic_range
     assert low < 1450000.0 < high
     assert "A1:E120" in trace.natural_language_proof
     assert "EUR/USD conversion fixed at 1.08" in trace.natural_language_proof
+    assert "95% Sensitivity Interval" not in trace.natural_language_proof
 
-    # Test JSON round-trip and Mermaid rendering
     json_file = tmp_path / "graph.json"
     engine.save_json(json_file)
     reloaded = LineageGraphEngine.load_json(json_file)
     assert reloaded.node_count == 5
     assert "flowchart LR" in reloaded.to_mermaid()
+
+
+def test_unvalidated_metric_with_unknown_uncertainty_never_receives_grade_a() -> None:
+    engine = LineageGraphEngine()
+    engine.add_node(
+        GraphNode(
+            node_id="metric_unvalidated",
+            kind=NodeKind.METRIC,
+            label="Unvalidated Count",
+            value_preview=42,
+            unit="rows",
+            uncertainty=UncertaintyProfile(
+                extraction_confidence=1.0,
+                data_completeness=1.0,
+                validation_pass_rate=None,
+                epistemic_uncertainty_pct=None,
+            ),
+        )
+    )
+    trace = engine.trace_metric_lineage("metric_unvalidated")
+    u = trace.propagated_uncertainty
+    assert u.trust_grade == TrustGrade.C_MODERATE
+    assert u.uncertainty_method == "unknown"
+    assert u.heuristic_range is None
+    assert u.composite_confidence_score is None
+    assert any("capped at C" in c for c in u.caveats)
+    assert any("unknown" in c.lower() for c in u.caveats)

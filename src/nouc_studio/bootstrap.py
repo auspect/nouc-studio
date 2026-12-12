@@ -19,21 +19,24 @@ from pathlib import Path
 from uuid import uuid4
 
 SKILL_NAMES = (
-    "marimo-pair-sandbox",
-    "deepwiki-live-grounding",
-    "adaptive-failure-memory",
-    "epistemic-lineage-studio",
-    "studio-experience-design",
-    "studio-view-authoring",
-    "studio-launch-recovery",
+    "nouc-lineage-analysis",
+    "nouc-marimo-export",
+    "nouc-optional-studio",
 )
 COPILOT_FILES = (
     "AGENTS.md",
     ".github/copilot-instructions.md",
     ".github/agents/nouc-studio.agent.md",
     *(f"skills/{name}/SKILL.md" for name in SKILL_NAMES),
-    "skills/studio-view-authoring/references/example-patterns.md",
 )
+AGENTS_FILES = (
+    "AGENTS.md",
+    *(f"skills/{name}/SKILL.md" for name in SKILL_NAMES),
+)
+SUPPORTED_AGENTS: dict[str, tuple[str, ...]] = {
+    "copilot": COPILOT_FILES,
+    "agents": AGENTS_FILES,
+}
 MANIFEST_PATH = ".nouc-studio/bootstrap.json"
 BACKUP_DIRECTORY = ".nouc-studio/bootstrap-backups"
 
@@ -56,14 +59,14 @@ class BootstrapResult:
     backup_dir: Path | None = None
 
 
-def load_copilot_resources() -> dict[str, bytes]:
+def load_copilot_resources(file_list: tuple[str, ...] = COPILOT_FILES) -> dict[str, bytes]:
     """Read the explicit allowlist from an installed wheel, never the current repo."""
     bundle = resources.files("nouc_studio").joinpath("_bootstrap")
     try:
-        return {name: bundle.joinpath(*name.split("/")).read_bytes() for name in COPILOT_FILES}
+        return {name: bundle.joinpath(*name.split("/")).read_bytes() for name in file_list}
     except (FileNotFoundError, NotADirectoryError) as exc:
         raise BootstrapError(
-            "The installed distribution is missing its Copilot resources. "
+            "The installed distribution is missing its bundled agent resources. "
             "Install a built nouc-studio wheel, rather than an editable source checkout."
         ) from exc
 
@@ -107,7 +110,7 @@ def _read_manifest(data: bytes | None) -> dict[str, str]:
         if (
             not isinstance(value, dict)
             or value.get("schema_version") != 1
-            or value.get("agent") != "copilot"
+            or value.get("agent") not in SUPPORTED_AGENTS
             or not isinstance(value.get("files"), dict)
         ):
             raise ValueError("invalid manifest structure")
@@ -141,7 +144,6 @@ def _write_checked(path: Path, data: bytes, expected: bytes | None) -> None:
             stream.write(data)
         _checked_path(path)
         if expected is None:
-            # link is atomic and fails when a destination appeared since preflight.
             os.link(temporary, path)
         else:
             if _read_existing(path) != expected:
@@ -158,23 +160,21 @@ def initialize_project(
     dry_run: bool = False,
     overwrite: bool = False,
 ) -> BootstrapResult:
-    """Install agent instructions, preserving edits and reporting every planned file.
-
-    All conflicts and unsafe destinations are checked before writes. An I/O error
-    can leave a partial installation; rerunning init safely completes it. This is
-    not a security boundary against a process concurrently replacing directories.
-    """
-    if agent != "copilot":
-        raise BootstrapError("Only --agent copilot is currently supported.")
+    """Install agent instructions, preserving edits and reporting every planned file."""
+    if agent not in SUPPORTED_AGENTS:
+        supported = ", ".join(sorted(SUPPORTED_AGENTS))
+        raise BootstrapError(f"Unsupported --agent '{agent}'. Choose one of: {supported}.")
+    target_files = SUPPORTED_AGENTS[agent]
     root = Path(os.path.abspath(project_dir))
     _checked_path(root, directory=True)
-    assets = load_copilot_resources()
-    if set(assets) != set(COPILOT_FILES):
-        raise BootstrapError("The installed Copilot resource allowlist is incomplete.")
+    all_assets = load_copilot_resources()
+    assets = {name: all_assets[name] for name in target_files if name in all_assets}
+    if set(assets) != set(target_files):
+        raise BootstrapError("The installed resource allowlist is incomplete.")
     manifest_file = root / MANIFEST_PATH
     original_manifest = _read_existing(manifest_file)
     previous = _read_manifest(original_manifest)
-    existing = {name: _read_existing(root / name) for name in COPILOT_FILES}
+    existing = {name: _read_existing(root / name) for name in target_files}
     actions: list[BootstrapFile] = []
     conflicts: list[str] = []
     for name, content in assets.items():
@@ -214,7 +214,6 @@ def initialize_project(
             "unchanged" if original_manifest == manifest else "update" if original_manifest else "create",
         )
     )
-    # Preflight backup paths too, even during dry-run; never create them to inspect.
     replacements = [name for name in assets if existing[name] not in (None, assets[name])]
     backup_dir = None
     if replacements:

@@ -1,30 +1,32 @@
-"""Pydantic models for Provenance, Code AST, Calculation Lineage, and Uncertainty Graphs."""
+"""Pydantic models for provenance, AST symbols, calculation lineage, and honest uncertainty."""
 
 from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+UncertaintyMethod = Literal["quadrature_heuristic", "unknown"]
+
 
 class NodeKind(StrEnum):
-    """Types of nodes in the unified Knowledge & Calculation Lineage DAG."""
+    """Types of nodes in the calculation lineage DAG."""
 
     SOURCE_FILE = "source_file"
     SOURCE_FRAGMENT = "source_fragment"
     CODE_AST = "code_ast"
-    MARIMO_CELL = "marimo_cell"
+    NOTEBOOK_CELL = "notebook_cell"
     TRANSFORM = "transform"
     VALIDATION_CHECK = "validation_check"
     METRIC = "metric"
     ASSUMPTION = "assumption"
-    STUDIO_VIEW = "studio_view"
+    EXPORT_ARTIFACT = "export_artifact"
 
 
 class EdgeKind(StrEnum):
-    """Types of directed edges in the unified Knowledge & Calculation Lineage DAG."""
+    """Types of directed edges in the calculation lineage DAG."""
 
     EXTRACTED_FROM = "extracted_from"
     DEFINED_IN = "defined_in"
@@ -33,21 +35,21 @@ class EdgeKind(StrEnum):
     VALIDATED_BY = "validated_by"
     COMPUTES = "computes"
     CONSTRAINED_BY = "constrained_by"
-    PROJECTED_INTO = "projected_into"
+    EXPORTED_TO = "exported_to"
 
 
 class TrustGrade(StrEnum):
-    """Epistemic trust grade for any computed metric or view."""
+    """Discrete heuristic trust grade for any computed metric."""
 
-    A_VERIFIED = "A"  # Exact calculation, 100% validation pass, high source confidence
-    B_HIGH = "B"  # Verified calculation with minor imputation or bounded variance
-    C_MODERATE = "C"  # Contains heuristic assumptions or partial source coverage
-    D_LOW = "D"  # High epistemic uncertainty or failed non-critical data checks
-    F_UNTRUSTED = "F"  # Failed critical validation or unverified code
+    A_VERIFIED = "A"  # Validated inputs, complete data, low heuristic uncertainty
+    B_HIGH = "B"  # Validated inputs with minor missingness or bounded uncertainty
+    C_MODERATE = "C"  # Unvalidated inputs, partial coverage, or moderate assumptions
+    D_LOW = "D"  # High uncertainty or failed non-critical data checks
+    F_UNTRUSTED = "F"  # Failed critical validation or low extraction confidence
 
 
 class SourceCoordinates(BaseModel):
-    """Exact physical location of a piece of data inside an ingested input file."""
+    """Exact physical location of data inside an ingested input file."""
 
     file_path: str = Field(description="Relative or absolute path to the source file.")
     file_hash_sha256: str = Field(description="SHA-256 digest of the raw file for auditability.")
@@ -61,34 +63,43 @@ class SourceCoordinates(BaseModel):
 
 
 class UncertaintyProfile(BaseModel):
-    """Quantitative and qualitative uncertainty profile attached to a node or metric."""
+    """Quantitative and qualitative uncertainty profile attached to a node or metric.
 
-    extraction_confidence: float = Field(
+    Ranges produced by the generic pipeline are heuristic sensitivity bounds,
+    never calibrated statistical confidence intervals. Missing evidence stays
+    explicitly unknown (``None``) rather than defaulting to verified precision.
+    """
+
+    extraction_confidence: float | None = Field(
         default=1.0,
         ge=0.0,
         le=1.0,
         description="Confidence in raw data extraction (1.0 for native Parquet/CSV/Excel, <1.0 for OCR/PDF).",
     )
-    data_completeness: float = Field(
+    data_completeness: float | None = Field(
         default=1.0,
         ge=0.0,
         le=1.0,
         description="Fraction of non-null valid records contributing to this node.",
     )
-    validation_pass_rate: float = Field(
-        default=1.0,
+    validation_pass_rate: float | None = Field(
+        default=None,
         ge=0.0,
         le=1.0,
-        description="Fraction of Pointblank / Monty assertions that passed on upstream inputs.",
+        description="Fraction of Pointblank assertions that passed on upstream inputs, or None if unvalidated.",
     )
-    epistemic_uncertainty_pct: float = Field(
-        default=0.0,
-        ge=0.0,
-        description="Estimated relative uncertainty percentage (+/- %) due to model/formula assumptions.",
-    )
-    confidence_interval_95: tuple[float, float] | None = Field(
+    epistemic_uncertainty_pct: float | None = Field(
         default=None,
-        description="95% confidence or sensitivity interval (lower_bound, upper_bound) for numeric metrics.",
+        ge=0.0,
+        description="Heuristic relative uncertainty percentage (+/- %), or None if unknown.",
+    )
+    heuristic_range: tuple[float, float] | None = Field(
+        default=None,
+        description="Heuristic sensitivity range (lower_bound, upper_bound); not a statistical 95% CI.",
+    )
+    uncertainty_method: UncertaintyMethod = Field(
+        default="unknown",
+        description="Explicit method used to compute heuristic_range ('quadrature_heuristic' or 'unknown').",
     )
     assumptions: list[str] = Field(
         default_factory=list,
@@ -99,13 +110,20 @@ class UncertaintyProfile(BaseModel):
         description="Known data limitations, missing segments, or edge cases.",
     )
     trust_grade: TrustGrade = Field(
-        default=TrustGrade.A_VERIFIED,
-        description="Computed epistemic trust grade (A through F).",
+        default=TrustGrade.C_MODERATE,
+        description="Computed heuristic trust grade (A through F).",
     )
 
     @property
-    def composite_confidence_score(self) -> float:
-        """Compute composite confidence in [0.0, 1.0] combining extraction, completeness, QA, and epistemic penalty."""
+    def composite_confidence_score(self) -> float | None:
+        """Compute heuristic composite score in [0.0, 1.0], or None if required inputs are unknown."""
+        if (
+            self.extraction_confidence is None
+            or self.data_completeness is None
+            or self.validation_pass_rate is None
+            or self.epistemic_uncertainty_pct is None
+        ):
+            return None
         epistemic_factor = max(0.0, 1.0 - (self.epistemic_uncertainty_pct / 100.0))
         score = (
             0.30 * self.extraction_confidence
@@ -117,7 +135,7 @@ class UncertaintyProfile(BaseModel):
 
 
 class GraphNode(BaseModel):
-    """A typed node in the Knowledge, AST & Calculation Lineage Graph."""
+    """A typed node in the calculation lineage graph."""
 
     node_id: str = Field(description="Unique deterministic identifier for the node.")
     kind: NodeKind = Field(description="Semantic category of the node.")

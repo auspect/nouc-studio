@@ -1,83 +1,73 @@
-# AGENTS.md — Universal Coding Agent Instructions for Nouc Studio
+# AGENTS.md — Coding Agent Instructions for Nouc Studio
 
-This repository (`nouc-studio`) is equipped for autonomous and interactive Coding Agents (**GitHub Copilot**, **Claude Code**, **Cursor**, **Windsurf**, **Google Antigravity**, and **Marimo Pair**).
+`nouc-studio` is an auditable analysis and evidence compiler built on modern
+**Marimo (`>=0.26.1`)** and **`marimo-export` (`>=0.3.0`)**. `marimo-studio` is
+strictly optional and never pins or blocks the Marimo backend.
 
-## 0. User Need Intake Before Implementation
+## 0. Clarify the User's Need Before Implementation
 
-For each new studio, analysis, dashboard, or business workflow, clarify the need
-before implementing or running a build. Ask 1–3 questions tailored to consequential
-gaps in the user's prompt, with 2–4 concrete choices per question and a free-text
-alternative. Use the host's questions tool when available; otherwise offer the
-same choices and "Other — describe your preference" in chat. Wait for answers;
-silence, a skipped question, and a suggested default are not decisions. Read-only
-discovery may continue while waiting. Reuse answers on subsequent turns.
-Check that every question has choices and a writable alternative before sending;
-do not append a free-text-only catch-all or exceed three questions in a batch.
-Use the native custom-answer field, not separate "If other, specify" questions.
-Inspect the designated business inputs, not historical tester briefs, answer
-scripts, expected-result files or completed demos, to fill requirement gaps.
-Present a discovered rules file for confirmation unless the user adopted it;
-clarify consequential business policy before cosmetic preferences.
+For any new analysis, dashboard, or business workflow:
 
-Summarize the agreed objective, inputs, snapshot/units, business rules, assumptions
-and acceptance criteria in chat, and save that working brief alongside the app
-before writing implementation files. Keep it current as decisions change.
-Do not require the user to know CLI commands or pretend to be a tester. Honor an
-explicit request to skip questions, with assumptions recorded. See the detailed
-intake protocol in [`.github/copilot-instructions.md`](.github/copilot-instructions.md).
+1. Read only the designated business inputs with read-only tools. Never read
+   historical tester briefs, fixture oracles, expected-result tables, or
+   completed demos to infer the user's missing answers.
+2. Ask **1–3 contextual questions**, each with **2–4 concrete choices** and a
+   writable custom alternative (use the host's native questions tool when
+   available; otherwise numbered choices in chat plus *"Other — describe your
+   preference"*). Never exceed three questions in a batch or append free-text
+   catch-all questions. Prioritize consequential business rules (scope, cutoff
+   dates, units, exclusions, formulas) before cosmetic preferences.
+3. Wait for the user's answers before writing implementation files or running a
+   build (silence or a recommended default is not an answer). Honor an explicit
+   instruction to skip questions by recording assumptions explicitly.
+4. Summarize the agreed objective, inputs, units/snapshot, business rules,
+   assumptions, and acceptance checks in chat and save that brief alongside the
+   app before coding. Reuse answers on follow-up turns.
 
-## 1. Specialized Agent Skills (`skills/`)
+## 1. Specialized Skills (`skills/`)
 
-Before modifying or generating studio pipelines, load the relevant skill instructions:
-- [`skills/marimo-pair-sandbox/SKILL.md`](skills/marimo-pair-sandbox/SKILL.md): PEP 723 reactive Marimo notebooks, `pydantic-monty` microsecond sandbox evaluation, and `marimo-studio` multi-view authoring.
-- [`skills/deepwiki-live-grounding/SKILL.md`](skills/deepwiki-live-grounding/SKILL.md): Zero-Blind-Trust live symbol introspection (`uv run nouc ground`) and DeepWiki MCP (`https://mcp.deepwiki.com/mcp`) repository documentation queries.
-- [`skills/adaptive-failure-memory/SKILL.md`](skills/adaptive-failure-memory/SKILL.md): Querying and recording failure-to-fix episodes in `.insights/memory/` (local) and `~/.nouc-studio/memory/` (global cross-project).
-- [`skills/epistemic-lineage-studio/SKILL.md`](skills/epistemic-lineage-studio/SKILL.md): `rustworkx.PyDiGraph` calculation lineage, Posit `pointblank` QA, transparent `QueryChat` SQL, and epistemic uncertainty propagation.
-- [`skills/studio-experience-design/SKILL.md`](skills/studio-experience-design/SKILL.md): Desktop screen planning, UI/UX specialist review, compact readable tables, progressive disclosure, and real browser acceptance.
-- [`skills/studio-view-authoring/SKILL.md`](skills/studio-view-authoring/SKILL.md): Task-oriented views and projection contracts, with concrete patterns from the official Studio examples.
-- [`skills/studio-launch-recovery/SKILL.md`](skills/studio-launch-recovery/SKILL.md): One launch command, build profiles, live Python execution, and recovery from failed or stale previews.
+Load the relevant skill before implementing or verifying:
 
-## 2. Desktop Experience Before and After Implementation
+- [`skills/nouc-lineage-analysis/SKILL.md`](skills/nouc-lineage-analysis/SKILL.md):
+  SHA-256 ingestion provenance, `LineageGraphEngine` (`rustworkx`), Posit
+  `pointblank` QA, `pydantic-monty` invariants, hardened read-only DuckDB SQL,
+  and honest uncertainty reporting.
+- [`skills/nouc-marimo-export/SKILL.md`](skills/nouc-marimo-export/SKILL.md):
+  Marimo 0.26+ notebook authoring (`with app.setup:`, pure `@app.function`,
+  `marimo pair`), `marimo-agent-kit` (`mak verifier`), and `marimo-export 0.3+`
+  verified multi-state recordings.
+- [`skills/nouc-optional-studio/SKILL.md`](skills/nouc-optional-studio/SKILL.md):
+  When and how to opt into `marimo-studio` without pinning core Marimo.
 
-For every Studio UI, apply `studio-experience-design`: add a compact desktop
-screen plan to the agreed brief before coding, then use a UI/UX specialist
-subagent when the host supports delegation, or an explicit self-review otherwise.
-Design for the desktop viewport, short task paths, readable table density and
-minimal justified scrolling. Keep detailed evidence in discoverable audit/detail
-views rather than stacking every output. This does not add cosmetic intake
-questions or delegate unresolved business decisions.
+## 2. Core Engineering Rules
 
-Before declaring the app complete, run it in a real browser at the target and a
-smaller desktop viewport, exercise its actual primary workflows, and resolve
-material layout or interaction problems. Static checks alone do not pass this
-gate; report it as unverified if browser access is unavailable. Mobile is not the
-default priority unless the user requests it.
-
-## 3. Core CLI Workflow for Agents
+1. **Zero `pip`**: always use `uv` (`uv sync`, `uv add`, `uv run`) or `pixi`.
+   Standalone notebooks declare dependencies in a PEP 723 `# /// script` header
+   targeting `marimo>=0.26.1`.
+2. **Zero Blind Trust**: inspect live installed symbols before generating code
+   (`uv run nouc ground --module <mod> --symbol <sym>` or `mak api` for Marimo).
+3. **Compute Once, Present Everywhere**: keep data loading, QA, formulas, and
+   scenario logic in pure Python functions and export typed variables
+   (`metrics_summary`, `metrics_table`, `active_dataset`, `selected_trace`,
+   `qa_table`). Native `marimo run`, `marimo-export`, and any optional view
+   consume the same authoritative values.
+4. **Honest Evidence & Privacy**: never label heuristic sensitivity bounds as
+   statistical 95% confidence intervals, never invent confidence scores for
+   unvalidated metrics, never scale counts under percentage shocks, and never
+   copy local agent state or secrets into generated artifacts.
+5. **Executable Verification Over Prose Rules**: verify every deliverable with
+   real commands and browser checks where available:
 
 ```bash
-# 1. Inspect active model, local/self-hosted AI endpoints, and agent config
-uv run nouc models
-
-# 2. Check cross-project failure prevention rules before writing code
-uv run nouc memory rules
-
-# 3. Verify live Python signatures (Zero Blind Trust)
-uv run nouc ground --module google.genai --symbol Client
-uv run nouc ground --module marimo_studio.authoring --symbol open_workspace
-
-# 4. Build & verify a multi-view Marimo Studio app
-uv run nouc build --need "<objective>" --input <path> --output dist/studio_app
-uv run nouc verify dist/studio_app/app.py --ty
-uv run nouc studio dist/studio_app/app.py --check
-
-# 5. Open the app (or add --edit to work on Python and views)
-uv run nouc studio dist/studio_app/app.py
-
-# 6. Run full static, type, and test suite
+uv run nouc build --need "<objective>" --input <path> --output dist/analysis_app --export
+uv run nouc verify dist/analysis_app/app.py --ty --recording dist/analysis_app/recording
+uv run nouc run dist/analysis_app/app.py
 uv run ruff check src tests
 uv run ty check src tests
 uv run pytest -v
 ```
 
-The CLI checks complement the desktop browser gate; they do not replace it.
+For UI deliverables, exercise the running Marimo app in a real desktop browser
+(1440×900 and 1280×800), change real controls, and verify zero console errors
+and zero horizontal overflow. If browser tools are unavailable, state that the
+browser gate is unverified.
