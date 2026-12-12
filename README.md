@@ -3,112 +3,109 @@
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12%2B-3776AB.svg)](pyproject.toml)
 
-Nouc Studio turns local files into an exploratory Marimo Studio with three views:
-an overview, calculation lineage and QA, and a data explorer. It records source
-hashes, transformations, checks and assumptions alongside computed summaries.
+Nouc Studio is an auditable analysis and evidence compiler built on modern
+**Marimo (`>=0.26.1`)** and **`marimo-export` (`>=0.3.0`)**. It turns local
+files (CSV, Excel, Parquet, PDF, DOCX, PPTX, Markdown, source code) into a
+self-contained reactive Marimo notebook with SHA-256 provenance, `rustworkx`
+calculation lineage, Pointblank data QA, Monty invariant checks, hardened
+read-only DuckDB SQL, and SHA-256 verified multi-state recordings.
 
-**Status: prototype.** The generic planner produces counts, totals and descriptive
-means. A business request such as “calculate retention” still needs agreed rules,
-explicit implementation and acceptance tests. Optional model use currently adds
-an assumption to the plan; it does not generate the business calculations.
+`marimo-studio` has been **retired** from this repository because
+`marimo-studio 0.4.2` hard-pins `marimo==0.25.2` and `marimo-export<0.3`,
+blocking Marimo `0.26+` and `marimo-export 0.3+`. See the
+[December 2026 redesign ADR](docs/redesign-2026-12.md) for the full design
+rationale, measurements, and retired components.
 
-## Try the synthetic example
+**Status: prototype.** The generic planner produces row counts, additive totals,
+and descriptive means. A business workflow such as "calculate net revenue
+retention" still needs agreed rules, explicit implementation, and domain tests.
+
+## Quick start (synthetic example)
 
 From a source checkout with Python 3.12+ and [uv](https://docs.astral.sh/uv/):
 
 ```bash
 uv sync --locked
 uv run python examples/offline_walkthrough.py
-uv run nouc studio dist/public-example/app.py
+uv run nouc run dist/public-example/app.py
 ```
 
-The walkthrough uses six synthetic CSV rows, disables LLM calls and gives both
-memory tiers fresh temporary directories. It checks the expected totals and runs
-the verification gate with ty. Choose a new output directory with `--output`
-when rerunning it. The generated notebook uses the synchronized project
-environment through the launcher. With Pixi, use `pixi run example-build` once,
-then `pixi run app`; `pixi run edit` opens the editor and `pixi run check-app`
-diagnoses build and Python failures. See [launch and preview recovery](docs/studio-launch.md).
+The walkthrough reads six synthetic CSV rows in offline mode (zero LLM calls,
+zero `.env` loading, zero leaked state files), builds a PEP 723 Marimo 0.26+
+notebook (`app.py`), captures and cryptographically verifies a 3-state
+`marimo-export 0.3+` recording (`baseline`, `downside`, `upside`) plus a
+zero-CDN `file://` interactive HTML report (`app_offline_report.html`), checks
+independent acceptance expectations (confirming counts and non-additive measures
+stay invariant while scalable totals change), and runs the full verification
+gate with `ty`.
 
-Read the [walkthrough and examples](examples/README.md) for expected output,
-artifact contents and the separate browser acceptance check. Downloads during
-environment setup and browser assets are separate from disabling LLM calls.
+Use `--skip-export` for faster local iteration (~15 s), or `--output <dir>`
+when rerunning. With Pixi, use `pixi run example-build`, `pixi run app`,
+`pixi run edit`, `pixi run export-app`, and `pixi run check-app`.
 
 ## Documentation
 
 | Task | Guide |
 | --- | --- |
-| Run examples and inspect evidence | [Examples](examples/README.md) |
-| Launch, edit or repair a Studio preview | [Studio launch](docs/studio-launch.md) |
-| Adapt concrete official Studio examples | [Agent view-authoring skill](skills/studio-view-authoring/SKILL.md) |
-| Start a consumer project with Copilot | [New project](docs/new-project.md) |
-| Understand the pipeline and its limits | [Architecture](docs/architecture.md) |
-| Evaluate OpenUI and challenge the current design | [Review dated 23 October 2026](docs/openui-review-2026-10.md) |
+| Read the first-principles redesign & empirical benchmarks | [December 2026 Redesign ADR](docs/redesign-2026-12.md) |
+| Run examples, inspect recordings & browser checks | [Examples](examples/README.md) |
+| Start a consumer project with Copilot or `AGENTS.md` agents | [New project](docs/new-project.md) |
+| Understand the 5-stage pipeline, contracts, and security boundaries | [Architecture](docs/architecture.md) |
+| Historical OpenUI boundary review (October 2026) | [Review dated 23 October 2026](docs/openui-review-2026-10.md) |
 | Keep private data out of a public repository | [Public data and artifacts](docs/public-data.md) |
 | Build or publish Python packages | [Publishing](docs/publishing.md) |
 | Develop and verify changes | [Contributing](CONTRIBUTING.md) |
 
 ## Start your own project
 
-Install `nouc-studio[verify]` in a uv project, then run:
+Install `nouc-studio[verify]` in a `uv` project, then initialize agent
+instructions explicitly:
 
 ```bash
-uv run nouc init --agent copilot
+uv run nouc init --agent copilot   # AGENTS.md + .github Copilot files + 4 skills
+uv run nouc init --agent agents    # AGENTS.md + 4 skills (AGENTS.md-native tools & marimo pair)
 ```
 
-Select **Nouc Studio** in VS Code Copilot and describe the decision or workflow
-you need. The bundled instructions require the agent to clarify consequential
-business rules, save a brief, implement and verify the app, and check its actual
-desktop workflows. The [new-project guide](docs/new-project.md) covers package
-indexes, isolated initialization and upgrades.
+Installing or importing `nouc-studio` never writes project files automatically.
+The four bundled skills cover [lineage & QA](skills/nouc-lineage-analysis/SKILL.md),
+[Marimo 0.26+ & `marimo-export`](skills/nouc-marimo-export/SKILL.md),
+[desktop UX & screen design](skills/nouc-ux-design/SKILL.md), and
+[workflow friction & adaptation](skills/nouc-workflow-adaptation/SKILL.md).
 
-The initializer writes project instructions and skills only when explicitly run.
-Installing or importing Nouc does not initialize a project. Copilot's IDE sign-in
-and Nouc's optional runtime model credentials are separate.
-
-## What runs today
+## Architecture at a glance
 
 ```mermaid
 flowchart LR
-    Files["Local files"] --> Ingest["Ingest and record provenance"]
-    Ingest --> Plan["Plan descriptive summaries"]
-    Plan --> Compute["Compute, validate and trace"]
-    Compute --> Studio["Generate Marimo Studio"]
-    Studio --> Checks["Run verification and write report"]
-    Studio --> Main["main: overview"]
-    Studio --> Audit["audit: lineage and QA"]
-    Studio --> Ops["ops: data explorer"]
+    Files["Local files"] --> Ingest["1. Ingest & SHA-256 provenance"]
+    Ingest --> Plan["2. Plan metrics (unified additivity & count rule)"]
+    Plan --> Compute["3. Monty + Pointblank + rustworkx DAG"]
+    Compute --> Notebook["4. Marimo 0.26+ app.py & typed exports"]
+    Notebook --> Verify["5. Verification gate (marimo check, session, oracle, ruff, ty)"]
+    Notebook --> Run["nouc run / nouc edit (native 3-tab UI + marimo pair)"]
+    Notebook --> Export["nouc export (marimo-export 0.3+ Recording v1 + offline HTML)"]
+    Notebook --> Browser["nouc check-browser (1440x900 & 1280x800 element-level gate)"]
 ```
 
-The five named agent stages execute sequentially. Polars and DuckDB handle data;
-Pointblank checks tables; Monty evaluates formula snippets; rustworkx stores the
-lineage DAG. The generated notebook and its views use Marimo and marimo-studio.
-See the [architecture guide](docs/architecture.md) for the distinction between
-source ingestion, calculation evidence and domain correctness.
+Core CLI commands:
 
-Supported input readers cover CSV, Excel, Parquet, PDF, DOCX, PPTX, Markdown,
-text, images and source code. Extraction support varies by format. Ingesting a
-formula file or methodology document does not execute or adopt its rules.
+- `nouc build --need "..." --input <path> --output <dir> [--export --offline-html] [--checks acceptance.json]` — build, verify against independent Parquet/acceptance checks, and optionally record.
+- `nouc run <app.py>` / `nouc edit <app.py>` — launch natively on Marimo 0.26+ (`--watch` in edit mode, ready for `marimo pair`).
+- `nouc export <app.py> --output <dir> [--offline-html | --format html]` — capture verified multi-state recordings (`marimo-export 0.3+`) or static HTML snapshots.
+- `nouc verify <app.py> [--ty] [--mak] [--checks acceptance.json] [--recording <dir>]` & `nouc verify-recording <dir>` — deterministic verification gates (independent numeric oracle, fail-closed `--mak`).
+- `nouc check-browser <app.py> [--offline-html <file>] [--scenario <json>]` — zero-GPU desktop Chromium gate (1440×900 & 1280×800, element-level light & Shadow DOM overflow check; requires `playwright` / `[browser]` extra).
+- `nouc friction {log,adapt,summary,audit-instructions}` — untracked project-local friction journal and workflow adaptation loop.
+- `nouc ground --module <mod> --symbol <sym>` — live Python symbol inspection.
+- `nouc models` — inspect active runtime mode and core Marimo versions.
 
 ## Models and configuration
 
-The public [configuration template](.env.example) starts in `offline` mode.
-Set `INSIGHTS_DEFAULT_LLM_MODEL=offline` explicitly when model calls are unwanted,
-including when the parent shell contains credentials. The Python configuration
-has its own default; the walkthrough overrides it directly.
+The default runtime is **offline and deterministic** (`NOUC_DEFAULT_LLM_MODEL=offline`).
+Optional cloud or self-hosted assumption enrichment requires installing the
+`nouc-studio[llm]` extra (`pydantic-ai-slim[google]`, `google-genai`) and
+setting a model identifier in `.env` (see [.env.example](.env.example)).
+Legacy `INSIGHTS_DEFAULT_LLM_MODEL` remains recognized as a fallback.
 
-```bash
-uv run nouc models
-uv run nouc ground --module pydantic_ai.models --symbol KnownModelName
-```
-
-`models` reports configuration and credential presence. `ground` inspects an
-installed symbol. Neither command authenticates to a provider or proves that a
-model identifier is available to your account. Verify identifiers and SDK extras
-against the provider and your installed PydanticAI version before enabling a
-cloud or self-hosted model. The base dependency declares the Google extra.
-
-## Verification and limits
+## Verification and boundaries
 
 ```bash
 uv run ruff check src tests scripts examples/offline_walkthrough.py examples/ui_contract.py
@@ -116,37 +113,19 @@ uv run ty check src tests scripts examples/offline_walkthrough.py examples/ui_co
 uv run pytest -v
 ```
 
-The gate checks notebook structure, execution and selected static/layout rules.
-Domain assertions and real browser interaction checks remain separate. A
-`TrustGrade` summarizes configured heuristics; it is not a calibrated probability.
-The legacy `confidence_interval_95` field carries heuristic ranges in the generic
-pipeline, not statistical 95% confidence intervals.
-
-Use the prototype with trusted local inputs. The SQL explorer's keyword filters
-are not a security sandbox. `nouc build` returns nonzero when its notebook,
-view, data QA or explanation checks fail. Inspect the report and use
-`nouc studio <app.py> --check` to diagnose view builds and Python execution.
-
-## Public repository boundaries
-
-Keep credentials, business inputs and raw failure memory local. The generator
-currently copies memory episodes, including global episodes, into
-`adaptive_memory_snapshot.json`. Generated reports can also contain prompts,
-source records and absolute paths. Ignoring the original memory directory does
-not sanitize a generated bundle.
-
-The walkthrough isolates memory. Keep its generated `dist/` files local too;
-publish only deliberately reviewed artifacts. See the [public-data guide](docs/public-data.md)
-for Git history and package boundaries.
-
-## Names and compatibility
-
-The distribution is `nouc-studio`, the Python import is `nouc_studio`, and the
-primary CLI is `nouc`. The `nouc-studio` and `insights` command aliases remain
-available. Existing `INSIGHTS_*` settings and `.insights/memory/` remain supported.
-Global memory uses `~/.nouc-studio/memory/`, reusing an existing
-`~/.prism-studio/memory/` if the new directory does not exist. Replace historical
-`prism_studio` Python imports with `nouc_studio`.
+- **Honest uncertainty**: Generic bounds are stored in `heuristic_range` with
+  `uncertainty_method="quadrature_heuristic"` (or `"unknown"` when evidence is
+  missing)—never mislabeled as statistical 95% confidence intervals (legacy
+  `confidence_interval_95` JSON payloads deserialize compatibly). Unvalidated
+  inputs (`validation_pass_rate=None`) are capped at `TrustGrade.C`.
+- **Single hardened read-only SQL executor**: Both `nouc_studio.query` and
+  generated notebooks share the exact same DuckDB validation and execution code
+  with `enable_external_access=false`, `lock_configuration=true`, and pushed
+  `limit(max_rows)`. Use OS/container isolation for multi-tenant untrusted
+  deployments.
+- **Privacy boundary**: The retired local/global failure-memory stores were
+  removed, and the project-local `.nouc-studio/friction/` log is gitignored and
+  excluded from builds and Python distributions. Still review all generated
+  outputs before publishing (see [public data and artifacts](docs/public-data.md)).
 
 Licensed under [Apache-2.0](LICENSE). Original attribution is retained in [NOTICE](NOTICE).
-

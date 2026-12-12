@@ -1,21 +1,29 @@
-# Start a new project with uv and VS Code Copilot
+# Start a new project with uv and coding agents
 
-Use a published wheel. You need uv, VS Code and a connected GitHub Copilot
-extension. No clone of the Nouc development repository or model API key is
-required for this Copilot workflow. Nouc's internal model configuration is a
-separate option; an IDE subscription does not supply API credentials to Python.
+Use a published wheel with Python 3.12+ and [uv](https://docs.astral.sh/uv/).
+No clone of the Nouc development repository or model API key is required: the
+core pipeline runs offline and deterministically on **Marimo 0.26+** and
+**`marimo-export` 0.3+**.
 
-## Development package from TestPyPI (PowerShell)
+## Initialize a project (PowerShell)
 
-Start in the parent directory of the new project. Choose an unused directory name:
+Start in the parent directory of the new project and choose an unused directory name:
 
 ```powershell
-uv init --bare --python 3.13 my-studio
-Set-Location my-studio
+uv init --bare --python 3.13 my-analysis
+Set-Location my-analysis
 uv python pin 3.13
+uv add "nouc-studio[verify]"
+uv run nouc init --agent copilot
+```
 
-@'
+Use `--agent agents` instead of `--agent copilot` when using an `AGENTS.md`-native
+agent (Claude Code, Codex, Antigravity, OpenCode, or `marimo pair`) and you do
+not need `.github/copilot-instructions.md` or `.github/agents/nouc-studio.agent.md`.
 
+For a prerelease on TestPyPI, add an explicit TestPyPI index in `pyproject.toml`:
+
+```toml
 [tool.uv.sources]
 nouc-studio = { index = "testpypi" }
 
@@ -23,89 +31,62 @@ nouc-studio = { index = "testpypi" }
 name = "testpypi"
 url = "https://test.pypi.org/simple/"
 explicit = true
-'@ | Add-Content pyproject.toml
-
-$noucVersion = (Invoke-RestMethod https://test.pypi.org/pypi/nouc-studio/json).info.version
-uv add "nouc-studio[verify]==$noucVersion"
-uv run nouc init --agent copilot
-code .
 ```
 
-The named index is explicit: only Nouc comes from TestPyPI, while dependencies
-come from PyPI. The chosen Nouc version and dependency hashes are saved in
-`uv.lock`. Python 3.13 is an example supported runtime; the pin records the
-interpreter choice. Run `uv sync --locked` on later checkouts.
-
-For a release available on PyPI, omit the TestPyPI configuration and use
-`uv add "nouc-studio[verify]"` instead. The `verify` extra supplies Ruff, ty and
-pytest; they are consumer tools, not installed by writing agent instructions.
+The `verify` extra supplies `ruff`, `ty`, and `pytest`. Add `nouc-studio[browser]`
+for Playwright desktop browser checks (`nouc check-browser`), and `nouc-studio[llm]`
+only if you explicitly opt into cloud or self-hosted LLM assumption enrichment.
 
 ## One-shot initialization with uvx
 
-For the PyPI release candidate, an isolated CLI invocation can initialize an
-existing project directory without first installing Nouc into that project:
+An isolated CLI invocation can initialize an existing project directory without
+first adding Nouc as a project dependency:
 
 ```powershell
-uvx --python 3.13 --from "nouc-studio==0.1.0rc1" nouc init --agent copilot
+uvx --python 3.13 --from "nouc-studio" nouc init --agent agents
 ```
 
-The explicit prerelease pin selects the candidate. `uvx` runs in its own
-environment and does not add project dependencies or create a project lock.
-An application that imports Nouc, Marimo or its other libraries still needs its
-own dependencies, for example `uv add "nouc-studio[verify]==0.1.0rc1"`, followed
-by `uv run` for builds, tests and execution. Keep the `uv` project workflow above
-for reproducible application development. See the official
-[uv tool isolation guide](https://docs.astral.sh/uv/guides/tools/).
+An application that runs `nouc build`, `nouc run`, or `nouc export` still needs
+project dependencies (`uv add "nouc-studio[verify]"`).
 
-## Use Copilot
+## Build, run, pair, export, and verify
 
-In the chat agent selector choose **Nouc Studio**. If the folder was already open
-before initialization, reopen it or reload VS Code to refresh agent discovery.
-Then send your ordinary business prompt. Follow any normal workspace trust and
-tool permission prompts presented by VS Code.
+```powershell
+# 1. Build a self-contained Marimo 0.26+ notebook + evidence bundle + verified recording
+uv run nouc build --need "Audit quarterly revenue and costs" --input data/revenue.csv --output dist/rev_app --export --offline-html
 
-The agent asks contextual business questions, saves a working brief, and designs
-the interface before implementation. The bundled UI/UX skill prioritizes desktop
-task flow, readable tables, useful controls and progressive disclosure. It uses
-a specialist subagent where the host supports delegation, or an explicit design
-review otherwise. It does not require a particular model or invent a tool.
+# 2. Serve natively on Marimo 0.26+ (zero frontend build step)
+uv run nouc run dist/rev_app/app.py
 
-The public `nouc_studio.studio.generator.render_studio_view_html` helper provides
-a compact Studio shell with section tabs (or a section selector for many panels).
-Related controls and results should be composed into cohesive task panels before
-passing them to the shell. This helper is optional when a custom interface better
-serves the brief; the multi-view runtime and verification requirements still apply.
+# 3. Edit live with --watch (works directly with `marimo pair`)
+uv run nouc edit dist/rev_app/app.py
 
-Verify actual inputs, edits, navigation and data updates in the running Studio.
-A static or generic verification pass alone cannot detect every widget or layout
-failure inside a projected view. Desktop checks are the default; mobile checks
-are needed only when the requested product calls for them.
+# 4. Re-capture or verify lightweight multi-state recordings (marimo-export 0.3+)
+uv run nouc export dist/rev_app/app.py --output dist/rev_app/recording --replace --offline-html
+uv run nouc verify dist/rev_app/app.py --ty --recording dist/rev_app/recording
 
-## Repeat, upgrade or inspect initialization
+# 5. Exercise the live app and offline HTML in headless Chromium (1440x900 & 1280x800)
+uv run --with playwright nouc check-browser dist/rev_app/app.py --offline-html dist/rev_app/app_offline_report.html
+```
+
+## Repeat, upgrade, or inspect initialization
 
 ```powershell
 uv run nouc init --agent copilot --dry-run
 uv run nouc init --agent copilot
 uv run nouc models
+uv run nouc friction audit-instructions
 ```
 
-`init` writes eleven managed resources: `AGENTS.md`, the Copilot instructions and
-agent definition, seven `skills/*/SKILL.md` files and the view-authoring example
-reference. The skills cover concrete official Studio patterns and
-`uv run nouc studio app.py` for launch and preview recovery; see the
-[launch guide](studio-launch.md). Its versioned manifest is
-`.nouc-studio/bootstrap.json`. Keep these files in your application's Git history.
-An identical rerun does not rewrite them. On an upgrade, unchanged managed files
-can be updated; user edits or unrelated existing files cause a conflict before
-the initializer writes anything.
+`init --agent copilot` writes seven managed resources: `AGENTS.md`,
+`.github/copilot-instructions.md`, `.github/agents/nouc-studio.agent.md`, and
+four `skills/*/SKILL.md` files (`nouc-lineage-analysis`, `nouc-marimo-export`,
+`nouc-ux-design`, `nouc-workflow-adaptation`). `init --agent agents` writes
+five managed resources (`AGENTS.md` plus the four skills).
 
-Inspect conflicts before choosing `--overwrite`. Explicit replacement backs up
-the old content under `.nouc-studio/bootstrap-backups/`, which is locally ignored
-by Git. The initializer does not install dependencies, run a build, create a
-remote, or modify global IDE settings. Installation and package imports have no
-bootstrap side effects.
-
-For developing Nouc itself, the canonical resources remain in this repository.
-The installed-wheel initializer intentionally does not fall back to a source
-checkout when its bundled assets are missing. Build and test the wheel as
-described in [publishing](publishing.md).
+Its versioned manifest is `.nouc-studio/bootstrap.json`. Keep these files in
+your application's Git history. An identical rerun does not rewrite them. On an
+upgrade, unchanged managed files can be updated; user edits or unrelated existing
+files cause a conflict before the initializer writes anything. Explicit
+replacement (`--overwrite`) backs up old content under
+`.nouc-studio/bootstrap-backups/`, which is locally ignored by Git.

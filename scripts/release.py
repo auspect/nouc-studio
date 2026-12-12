@@ -32,14 +32,10 @@ COPILOT_RESOURCE_FILES = (
     "AGENTS.md",
     ".github/copilot-instructions.md",
     ".github/agents/nouc-studio.agent.md",
-    "skills/marimo-pair-sandbox/SKILL.md",
-    "skills/deepwiki-live-grounding/SKILL.md",
-    "skills/adaptive-failure-memory/SKILL.md",
-    "skills/epistemic-lineage-studio/SKILL.md",
-    "skills/studio-experience-design/SKILL.md",
-    "skills/studio-view-authoring/SKILL.md",
-    "skills/studio-view-authoring/references/example-patterns.md",
-    "skills/studio-launch-recovery/SKILL.md",
+    "skills/nouc-lineage-analysis/SKILL.md",
+    "skills/nouc-marimo-export/SKILL.md",
+    "skills/nouc-ux-design/SKILL.md",
+    "skills/nouc-workflow-adaptation/SKILL.md",
 )
 WHEEL_BOOTSTRAP_PREFIX = "nouc_studio/_bootstrap/"
 FORBIDDEN_ARCHIVE_PARTS = {
@@ -114,8 +110,8 @@ def inspect_distributions(directory: Path, tag: str = "", test_version: str = ""
         if len(metadata_files) != 1:
             raise ValueError("Expected one wheel METADATA file.")
         wheel_metadata = BytesParser().parsebytes(wheel.read(metadata_files[0]))
-        if "nouc_studio/studio/workbench.py" not in names:
-            raise ValueError("The wheel is missing the runtime workbench.")
+        if "nouc_studio/notebook/generator.py" not in names:
+            raise ValueError("The wheel is missing the core Marimo notebook generator.")
         if any(n.split("/")[0] != "nouc_studio" and ".dist-info/" not in n for n in names):
             raise ValueError("The wheel contains files outside the package and its metadata.")
         allowed_github = {
