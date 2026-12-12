@@ -108,6 +108,13 @@ Before this redesign, `nouc-studio` coupled two conflicting responsibilities:
      zero-CDN `file://` viewer displaying hero cards, full audited metrics table,
      Pointblank QA table, and selected calculation proof per recorded state (not
      a full interactive lineage graph or SQL console—use `nouc run` for those).
+   - **Upstream `marimo-export 0.3.0` Linux `--replace` quirk handled**: on Linux
+     systems with `libacl.so.1`, `marimo-export 0.3.0`'s `_posix_acl` hashes raw
+     `acl_copy_ext` buffers containing uninitialized heap/padding bytes, causing
+     `destination_changed` false positives when replacing an existing directory
+     after heap activity. `record_notebook_states(..., replace=True)` stages into
+     a fresh sibling directory, verifies SHA-256 integrity first, and swaps
+     atomically with rollback on error.
 
 4. **Versioned Desktop Browser Gate (`verification/browser.py`, `nouc check-browser`)**:
    - Zero-GPU headless Chromium verifier exercising `1440×900` and `1280×800`

@@ -10,8 +10,10 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import shutil
 import sys
 import time
+import uuid
 from html import escape
 from pathlib import Path
 from typing import Any
@@ -84,6 +86,20 @@ def write_default_recording_plan(
     return plan_path
 
 
+def _replace_existing_directory(staged: Path, destination: Path) -> None:
+    """Swap a verified staged recording into an existing destination while preserving rollback."""
+    # Keep sibling temp names short so Windows MAX_PATH (260 chars) is never exceeded.
+    backup = destination.parent / f".b{uuid.uuid4().hex[:4]}"
+    os.replace(destination, backup)
+    try:
+        os.replace(staged, destination)
+    except BaseException:
+        if not destination.exists() and backup.exists():
+            os.replace(backup, destination)
+        raise
+    shutil.rmtree(backup)
+
+
 def record_notebook_states(
     notebook_path: Path,
     output_dir: Path,
@@ -105,20 +121,54 @@ def record_notebook_states(
     env = {**os.environ, "MARIMO_SERVER_SKIP_UPDATE_CHECK": "1", "PYTHONIOENCODING": "utf-8"}
 
     t0 = time.perf_counter()
-    recording = asyncio.run(
-        record_notebook(
-            resolved_nb,
-            resolved_out,
-            plan=plan,
-            replace=replace,
-            launcher=launcher,
-            environment=env,
-            exclude=("__marimo__", "recording", resolved_out.name),
-            timeout=timeout,
-            startup_timeout=min(60.0, timeout),
+    # When replacing an existing recording directory, stage into a fresh sibling directory first
+    # and swap only after cryptographic verification. This keeps previous output intact on failure
+    # and avoids a marimo-export 0.3.0 Linux libacl bug where `acl_copy_ext` padding bytes differ
+    # across heap allocations and falsely trigger `destination_changed` on `--replace`.
+    stage_for_replace = replace and (resolved_out.exists() or resolved_out.is_symlink())
+    if stage_for_replace:
+        if resolved_out.is_symlink() or not resolved_out.is_dir():
+            raise ValueError(f"Destination must be a real directory: {resolved_out}")
+        if resolved_nb.is_relative_to(resolved_out):
+            raise ValueError("The recording destination contains its source notebook.")
+        # Keep the sibling staging directory name shorter than `recording` for Windows MAX_PATH safety.
+        staging_dir = resolved_out.parent / f".r{uuid.uuid4().hex[:4]}"
+        try:
+            staged_rec = asyncio.run(
+                record_notebook(
+                    resolved_nb,
+                    staging_dir,
+                    plan=plan,
+                    replace=False,
+                    launcher=launcher,
+                    environment=env,
+                    exclude=("__marimo__", "recording", resolved_out.name, staging_dir.name),
+                    timeout=timeout,
+                    startup_timeout=min(60.0, timeout),
+                )
+            )
+            staged_rec.verify()
+            _replace_existing_directory(staging_dir, resolved_out)
+        finally:
+            if staging_dir.exists():
+                shutil.rmtree(staging_dir, ignore_errors=True)
+        recording = open_recording(resolved_out)
+        recording.verify()
+    else:
+        recording = asyncio.run(
+            record_notebook(
+                resolved_nb,
+                resolved_out,
+                plan=plan,
+                replace=replace,
+                launcher=launcher,
+                environment=env,
+                exclude=("__marimo__", "recording", resolved_out.name),
+                timeout=timeout,
+                startup_timeout=min(60.0, timeout),
+            )
         )
-    )
-    recording.verify()
+        recording.verify()
     elapsed = round(time.perf_counter() - t0, 2)
 
     files = [p for p in resolved_out.rglob("*") if p.is_file()]

@@ -274,6 +274,14 @@ def test_displayed_export_command_quotes_spaces_and_includes_replace(tmp_path: P
     assert f'"{out_dir / "recording"}"' in bundle.export_recording_command
     assert "--replace" in bundle.export_recording_command
 
+    # Without --replace, exporting into the existing recording directory still fails closed
+    no_replace = CliRunner().invoke(
+        cli_app,
+        ["export", bundle.notebook_path, "--output", str(out_dir / "recording")],
+    )
+    assert no_replace.exit_code == 1
+    assert "already exists" in no_replace.output
+
     # Re-running `nouc export ... --replace` against the already-exported recording directory succeeds
     re_export = CliRunner().invoke(
         cli_app,
@@ -286,3 +294,5 @@ def test_displayed_export_command_quotes_spaces_and_includes_replace(tmp_path: P
         ],
     )
     assert re_export.exit_code == 0, re_export.output
+    ok, detail = verify_recording(out_dir / "recording")
+    assert ok, detail
