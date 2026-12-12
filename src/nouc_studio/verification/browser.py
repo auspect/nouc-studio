@@ -179,6 +179,27 @@ def find_browser_executable() -> str | None:
     return None
 
 
+def resolve_launch_kwargs(playwright: Any) -> tuple[dict[str, Any], str | None]:
+    """Use explicit override or Playwright's bundled Chromium when installed, else system Chrome/Edge."""
+    kwargs: dict[str, Any] = {
+        "headless": True,
+        "args": ["--disable-gpu", "--no-first-run", "--no-proxy-server"],
+    }
+    env_override = os.environ.get("NOUC_BROWSER_EXECUTABLE")
+    if env_override and Path(env_override).is_file():
+        kwargs["executable_path"] = env_override
+        return kwargs, env_override
+
+    bundled = getattr(playwright.chromium, "executable_path", None)
+    if isinstance(bundled, str) and Path(bundled).is_file():
+        return kwargs, bundled
+
+    fallback = find_browser_executable()
+    if fallback:
+        kwargs["executable_path"] = fallback
+    return kwargs, fallback
+
+
 def _wait_for_http(url: str, proc: subprocess.Popen[str], timeout: float = 45.0) -> None:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     deadline = time.monotonic() + timeout
@@ -337,7 +358,7 @@ def run_browser_check(
         expected_shocked_text=expected_shocked_text,
         expected_invariant_text=expected_invariant_text,
     )
-    exe = find_browser_executable()
+    exe: str | None = None
     port = _find_free_port()
     url = f"http://localhost:{port}/"
     cmd = marimo_server_command(resolved_nb, edit=False, headless=True, port=port, no_token=True)
@@ -363,12 +384,7 @@ def run_browser_check(
     try:
         _wait_for_http(url, server_proc, timeout=startup_timeout)
         with pw_sync.sync_playwright() as playwright:
-            launch_kwargs: dict[str, Any] = {
-                "headless": True,
-                "args": ["--disable-gpu", "--no-first-run", "--no-proxy-server"],
-            }
-            if exe:
-                launch_kwargs["executable_path"] = exe
+            launch_kwargs, exe = resolve_launch_kwargs(playwright)
             browser = playwright.chromium.launch(**launch_kwargs)
             try:
                 first_w, first_h = viewports[0]
@@ -394,13 +410,37 @@ def run_browser_check(
                         elif step.action == "step_slider":
                             slider = page.locator('[role="slider"]').first
                             slider.wait_for(timeout=step.timeout_ms)
-                            slider.focus()
                             key = step.value or "ArrowRight"
+                            moved = 0
                             for _ in range(max(1, step.steps)):
+                                before = slider.get_attribute("aria-valuenow")
+                                slider.focus()
                                 page.keyboard.press(key)
-                                page.wait_for_timeout(450)
+                                changed = False
+                                deadline = time.monotonic() + min(step.timeout_ms / 1000.0, 5.0)
+                                retried = False
+                                while time.monotonic() < deadline:
+                                    after = slider.get_attribute("aria-valuenow")
+                                    if before is None or after != before:
+                                        changed = True
+                                        break
+                                    if not retried and time.monotonic() > deadline - 2.5:
+                                        slider.focus()
+                                        page.keyboard.press(key)
+                                        retried = True
+                                    page.wait_for_timeout(100)
+                                if not changed:
+                                    raise TimeoutError(
+                                        f"Slider value did not advance from {before!r} after {key}"
+                                    )
+                                moved += 1
+                                page.wait_for_timeout(250)
                             outcomes.append(
-                                BrowserStepOutcome(step=label, passed=True, detail=f"{key} x{step.steps}")
+                                BrowserStepOutcome(
+                                    step=label,
+                                    passed=True,
+                                    detail=f"{key} x{moved} (value={slider.get_attribute('aria-valuenow')})",
+                                )
                             )
                         elif step.action == "fill_sql":
                             ta = page.locator("textarea").first

@@ -49,11 +49,14 @@ Before this redesign, `nouc-studio` coupled two conflicting responsibilities:
    - **Single additivity & count rule** (`pipeline/planner.py`, persisted in
      `lineage_graph.json` and consumed identically by `active_dataset` in `app.py`):
      non-additive measures (`rate`, `ratio`, `pct`, `latency`, `duration`, `price`,
-     `weight`, `score`, percentiles) and discrete counts (`customers`, `orders`,
-     `headcount`, `enrolled_patients`, `monthly_requests_k`, `count`, `rows`, plus
-     unrecognized integer columns lacking a continuous/monetary magnitude name)
-     receive `scalable=False` and are **never** scaled in metrics or `active_dataset`.
-     Unspecified units remain `""` rather than inventing `"total"` or `"avg"`.
+     `weight`, `score`, percentiles) and **detected count columns** (explicit count
+     names such as `customers`, `orders`, `visitors_total`, `headcount`,
+     `enrolled_patients`, `monthly_requests_k`, `count`, `rows`, plus unrecognized
+     integer or non-negative whole-number float columns lacking a continuous/monetary
+     magnitude name) receive `scalable=False` and are kept fixed in metrics and
+     `active_dataset`. Fractional means of count columns preserve decimals (e.g.,
+     `122.67 count`) while whole-number totals display as integers. Unspecified
+     units remain `""` rather than inventing `"total"` or `"avg"`.
    - **Single canonical read-only DuckDB SQL executor** (`query/executor.py`):
      `export_standalone_readonly_sql_source()` embeds the exact byte-for-byte
      `validate_readonly_sql` and `execute_readonly_sql` source into every
@@ -72,6 +75,10 @@ Before this redesign, `nouc-studio` coupled two conflicting responsibilities:
      - `nouc build --checks <json>` and `nouc verify --checks <json>` check
        caller-supplied `AcceptanceCheck` expectations against baseline traces and
        `marimo-export` scenario states, failing nonzero on any mismatch or missing target.
+       `nouc verify <app.py>` automatically detects a sibling `recording/recording.json`
+       when `--recording` is omitted (so `pixi run check-app` validates both scenario
+       acceptance checks and recording SHA-256 digests), while still failing closed if
+       non-baseline checks exist without any recording.
      - Explicit `--mak` fails closed (exit 1) when `mak` is absent from `PATH`.
 
 2. **Idiomatic Marimo 0.26+ Notebook Compiler (`notebook/generator.py`, `notebook/runner.py`)**:
@@ -125,9 +132,9 @@ private local data:
 | Aspect | What was kept | What was changed for `nouc-studio` (and why) |
 | --- | --- | --- |
 | **Signal triage** | Strict separation between repeatable workflow **irritants** and external **incidents** (outages/environment limits never mutate instructions). | Enforced in Python (`record_adaptation` raises `ValueError` if an incident targets `instruction` or `skill`, and `environment` causes cannot be logged as `irritant`). Added `origin="review"` alongside `user` and `agent`. |
-| **Escalation ladder** | Smallest effective adaptation layer (`none` → `skill` → `instruction` → `check`/`code`), recording `rejected` proposals so agents do not repeat them, and promoting prose to executable checks on recurrence. | Replaced custom hook/wiki layers with `nouc verify`, `nouc check-browser`, `pytest`, and `nouc ground` (portable across any consumer repo or IDE). `nouc friction summary` automatically flags recurring patterns under `promote_to_check` and detects ineffective prose adaptations followed by recurrence. |
-| **Storage & privacy** | Lightweight append-only JSONL (no DuckDB/Rustworkx database). | Stored exclusively in a **project-local, gitignored** path (`.nouc-studio/friction/journal.jsonl` with `.nouc-studio/friction/.gitignore = "*"`), blocked from wheels/sdists in `scripts/release.py`, never copied into `nouc build` outputs, and guarded by a secret-pattern validator. Only clean generic adaptations (tests, code, concise English instructions) enter Git. |
-| **Instruction hygiene** | Always-loaded instruction line budget (80 lines for `AGENTS.md`). | Built directly into the CLI (`nouc friction audit-instructions`, exit 1 if over budget) instead of a standalone workspace script that breaks inside wheel installs. |
+| **Escalation ladder** | Smallest effective adaptation layer (`none` → `skill` → `instruction` → `check`/`code`), explicit user approval before editing instructions/skills, recording `rejected` proposals so agents do not repeat them, and promoting prose to executable checks on recurrence. | Replaced custom hook/wiki layers with `nouc verify`, `nouc check-browser`, `pytest`, and `nouc ground` (portable across any consumer repo or IDE). `nouc friction summary --strict` exits `1` whenever recurring patterns remain under `promote_to_check` without an applied executable `check`/`code` adaptation, and detects ineffective prose adaptations followed by recurrence. |
+| **Storage & privacy** | Lightweight append-only JSONL (no DuckDB/Rustworkx database). | Stored by default in a **project-local, gitignored** path (`.nouc-studio/friction/journal.jsonl` with `.nouc-studio/friction/.gitignore = "*"`), with an optional `NOUC_FRICTION_JOURNAL` env override to share one local file outside Git across multiple worktrees. Blocked from wheels/sdists in `scripts/release.py`, never copied into `nouc build` outputs, and guarded by a secret-pattern validator. Only clean generic adaptations (tests, code, concise English instructions) enter Git. |
+| **Instruction hygiene** | Always-loaded instruction line budget (80 lines for `AGENTS.md`). | Built directly into the CLI (`nouc friction audit-instructions`, exit 1 if over budget) and enforced in `.github/workflows/ci.yml` instead of a standalone workspace script that breaks inside wheel installs. |
 
 ### Options Considered and Rejected
 
@@ -168,7 +175,7 @@ private local data:
 | Warm walkthrough (build + `ty` gate, no export) | `56.41 s` (`116.27 s` cold; incl. 3 Studio views) | **~15 s** internal (`8` files / ~396 KiB) |
 | Warm walkthrough + 3-state `marimo-export` + offline HTML + `ty` + acceptance checks | N/A | **`35.56 s`** internal (`19.78 s` recording), **`15` files / ~222 KiB** recording |
 | External `mak verifier --conseils --json` on generated `app.py` | **13 diagnostics** (4 `AG304` warnings, 9 advices) | **0 diagnostics** (`0` errors, `0` warnings, `0` advices; 18 cells passing `--sandbox=uv`) |
-| Scenario shock on counts (`customers`, `orders`, `headcount`, `enrolled_patients`, `monthly_requests_k`) | Scaled counts alongside monetary totals | **Fixed (`scalable=False`)** in metrics AND `active_dataset`; `latency_ms` never scaled |
+| Scenario shock on detected counts (`customers`, `orders`, `visitors_total`, `headcount`, `enrolled_patients`, `monthly_requests_k`, whole-number floats) | Scaled counts alongside monetary totals | **Fixed (`scalable=False`)** in metrics AND `active_dataset`; fractional count means preserve decimals (`122.67 count`); `latency_ms` never scaled |
 | Numeric oracle, `--checks`, & `--mak` | Tautological `1 + 1 == 2`; `--mak` exited 0 on SKIP | Independent Parquet recomputation + `--checks` JSON fail on tampered/wrong figures; `--mak` exits 1 if `mak` missing |
 | SQL hardening & `range(1e10)` | Dual implementations; `.pl().head(500)` materialized first | Single verbatim source (`export_standalone_readonly_sql_source`); `SELECT * FROM range(10000000000)` returns 500 rows in **<1 ms** |
 | Desktop browser gate (`nouc check-browser`, `1440×900` & `1280×800`, `--disable-gpu`) | Unversioned; page-level `scrollWidth` missed clipped 4th card | **Versioned command & tests**: fails on intentionally clipped `nowrap` cards at `1280×800`; passes with **0 clipped/overflowing elements** across light + Shadow DOM on fixed 3-card layout, slider `+10%`, Lineage tab, SQL block + tab persistence, and `file://` offline HTML (0 external requests) |
@@ -207,8 +214,8 @@ private local data:
 - Locked `.venv` sync with `marimo==0.26.1` and `marimo-export==0.3.0` (`92` core packages; zero `marimo-studio`, `wigglystuff`, or `playwright` in core).
 - Static, unit, and integration suites: `ruff check`, `ty check`, full `pytest` suite (including count invariance on `customers`/`orders`/`headcount`/`enrolled_patients`/`monthly_requests_k`, `active_dataset` filtering, tampered-trace Parquet oracle failure, `--checks` failure/pass, `--mak` fail-closed, single SQL source equality, `range(1e10)` DuckDB pushdown <1 ms, `confidence_interval_95` backward compatibility, HTML-escaped hostile title runtime check, `nouc friction` incident/secret/recurrence/budget invariants, relative markdown link verification, and wheel/sdist build + isolated `check_bootstrap_install.py`).
 - External `mak verifier --conseils --json` on generated `app.py`: 0 errors, 0 warnings, 0 advices (18 cells passing `--sandbox=uv`).
-- Versioned desktop browser tests (`tests/test_browser_check.py` / `nouc check-browser`, `--disable-gpu`): negative clipped-card failure at `1280×800` + positive zero-overflow pass at `1440×900` & `1280×800` on generated app & air-gapped `file://` offline HTML.
-- GitHub Actions CI matrix: **`ubuntu-24.04` and `windows-2025` on Python `3.12` and `3.13`**.
+- Versioned desktop browser tests (`tests/test_browser_check.py` / `nouc check-browser`, `--disable-gpu`): negative clipped-card failure at `1280×800` + positive zero-overflow pass at `1440×900` & `1280×800` on generated app & air-gapped `file://` offline HTML, enforced in CI (`browser-gate` job on `ubuntu-24.04` with `NOUC_REQUIRE_BROWSER_TESTS=1`).
+- GitHub Actions CI matrix: **`ubuntu-24.04` and `windows-2025` on Python `3.12` and `3.13`** (including `nouc friction audit-instructions` and `nouc verify dist/public-example/app.py --ty`), plus **`browser-gate`** on `ubuntu-24.04` / Python `3.12` running Playwright Chromium browser tests and `nouc check-browser`.
 
 ### Deduced (not benchmarked here)
 - Large-table scaling (`>100k` rows): Marimo 0.26.1 and Arrow IPC streaming are designed for large datasets, and `overview_panel` caps preview at `.head(100)`, while raw-value Monty summation caps at `10,000` rows before delegating to Polars.

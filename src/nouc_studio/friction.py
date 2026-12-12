@@ -17,6 +17,7 @@ Key invariants enforced in code:
 from __future__ import annotations
 
 import json
+import os
 import re
 from datetime import UTC, datetime
 from pathlib import Path
@@ -125,15 +126,20 @@ class FrictionSummary(BaseModel):
 
 
 def journal_path_for(project_dir: Path) -> Path:
-    """Return the untracked project-local friction journal path."""
+    """Return the untracked friction journal path (or `NOUC_FRICTION_JOURNAL` for shared local worktrees)."""
+    override = os.environ.get("NOUC_FRICTION_JOURNAL", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
     return project_dir.resolve() / FRICTION_JOURNAL_REL
 
 
-def _ensure_ignored_dir(journal_path: Path) -> None:
+def _ensure_ignored_dir(journal_path: Path, project_dir: Path) -> None:
     journal_path.parent.mkdir(parents=True, exist_ok=True)
-    gitignore = journal_path.parent / ".gitignore"
-    if not gitignore.exists():
-        gitignore.write_text("*\n", encoding="utf-8")
+    default_dir = (project_dir.resolve() / FRICTION_DIR_REL).resolve()
+    if journal_path.parent.resolve() == default_dir:
+        gitignore = journal_path.parent / ".gitignore"
+        if not gitignore.exists():
+            gitignore.write_text("*\n", encoding="utf-8")
 
 
 def load_journal(project_dir: Path) -> tuple[list[FrictionEvent], list[AdaptationDecision]]:
@@ -201,7 +207,7 @@ def log_friction_event(
         recurrence_of=recurrence_of,
     )
     path = journal_path_for(project_dir)
-    _ensure_ignored_dir(path)
+    _ensure_ignored_dir(path, project_dir)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(event.model_dump_json() + "\n")
     return event
@@ -225,7 +231,7 @@ def record_adaptation(
     if (event.kind == "incident" or event.cause == "environment") and layer in ("instruction", "skill"):
         raise ValueError(
             f"Event {event_id} is an external incident (cause={event.cause}); "
-            "incidents must never modify agent instructions or skills (use layer='none' or 'tooling'/'code')."
+            "incidents must never modify agent instructions or skills (use layer='none', 'check', or 'code')."
         )
 
     today = datetime.now(UTC).strftime("%Y-%m-%d")
@@ -238,7 +244,7 @@ def record_adaptation(
         summary=summary,
     )
     path = journal_path_for(project_dir)
-    _ensure_ignored_dir(path)
+    _ensure_ignored_dir(path, project_dir)
     with path.open("a", encoding="utf-8") as stream:
         stream.write(decision.model_dump_json() + "\n")
     return decision

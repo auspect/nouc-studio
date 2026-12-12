@@ -60,7 +60,7 @@ def test_incidents_cannot_modify_agent_instructions_or_skills(tmp_path: Path) ->
         symptom="Transient TLS timeout reaching package index.",
         cost="Retried uv sync once.",
     )
-    with pytest.raises(ValueError, match="must never modify agent instructions or skills"):
+    with pytest.raises(ValueError, match=r"use layer='none', 'check', or 'code'") as exc_info:
         record_adaptation(
             tmp_path,
             event_id=inc.event_id,
@@ -68,6 +68,7 @@ def test_incidents_cannot_modify_agent_instructions_or_skills(tmp_path: Path) ->
             status="applied",
             summary="Retry uv sync forever.",
         )
+    assert "tooling" not in str(exc_info.value)
     with pytest.raises(ValueError, match="must never modify agent instructions or skills"):
         record_adaptation(
             tmp_path,
@@ -189,3 +190,83 @@ def test_audit_instructions_enforces_line_budget_and_cli_roundtrip(tmp_path: Pat
     assert sum_res.exit_code == 0, sum_res.output
     payload = json.loads(sum_res.output)
     assert payload["irritant_count"] == 1
+
+
+def test_friction_summary_strict_fails_on_unresolved_recurrence_and_passes_after_check(
+    tmp_path: Path,
+) -> None:
+    first = log_friction_event(
+        tmp_path,
+        kind="irritant",
+        pattern="missing-replace-flag",
+        cause="tooling",
+        origin="review",
+        symptom="Export command failed on second run without --replace.",
+        cost="Manual flag lookup.",
+    )
+    second = log_friction_event(
+        tmp_path,
+        kind="irritant",
+        pattern="missing-replace-flag",
+        cause="tooling",
+        origin="review",
+        symptom="Export command failed again without --replace.",
+        cost="Second rework pass.",
+        recurrence_of=first.event_id,
+    )
+    runner = CliRunner()
+    strict_fail = runner.invoke(
+        app, ["friction", "summary", "--project-dir", str(tmp_path), "--strict", "--json"]
+    )
+    assert strict_fail.exit_code == 1
+    payload = json.loads(strict_fail.output)
+    assert payload["promote_to_check"] == ["missing-replace-flag"]
+
+    record_adaptation(
+        tmp_path,
+        event_id=second.event_id,
+        layer="check",
+        status="applied",
+        target_file="tests/test_pipeline_and_export.py",
+        summary="Added regression test requiring --replace in export command.",
+    )
+    strict_pass = runner.invoke(
+        app, ["friction", "summary", "--project-dir", str(tmp_path), "--strict"]
+    )
+    assert strict_pass.exit_code == 0, strict_pass.output
+
+
+def test_friction_journal_supports_shared_env_override_across_worktrees(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    shared_journal = tmp_path / "shared_local" / "friction.jsonl"
+    wt1 = tmp_path / "wt1"
+    wt2 = tmp_path / "wt2"
+    wt1.mkdir()
+    wt2.mkdir()
+    monkeypatch.setenv("NOUC_FRICTION_JOURNAL", str(shared_journal))
+
+    ev1 = log_friction_event(
+        wt1,
+        kind="irritant",
+        pattern="shared-worktree-defect",
+        cause="tooling",
+        origin="agent",
+        symptom="Seen in worktree 1.",
+        cost="1 retry.",
+    )
+    log_friction_event(
+        wt2,
+        kind="irritant",
+        pattern="shared-worktree-defect",
+        cause="tooling",
+        origin="review",
+        symptom="Seen again in worktree 2.",
+        cost="1 rework.",
+        recurrence_of=ev1.event_id,
+    )
+    summary = summarize_friction(wt1)
+    assert summary.recurring_patterns == {"shared-worktree-defect": 2}
+    assert summary.promote_to_check == ["shared-worktree-defect"]
+    assert not (shared_journal.parent / ".gitignore").exists()

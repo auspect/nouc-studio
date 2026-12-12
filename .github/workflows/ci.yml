@@ -51,6 +51,9 @@ jobs:
       - name: Run Ty Typechecker
         run: uv run ty check src tests scripts examples/offline_walkthrough.py examples/ui_contract.py
 
+      - name: Audit Always-Loaded Instruction Line Budget
+        run: uv run nouc friction audit-instructions
+
       - name: Run Pytest Suite
         run: uv run pytest -v
 
@@ -64,6 +67,7 @@ jobs:
       - name: Verify public offline examples
         run: |
           uv run python examples/offline_walkthrough.py
+          uv run nouc verify dist/public-example/app.py --ty
           uv run python examples/ui_contract.py --traces dist/public-example/evidence/lineage_traces.json
 
       - name: Build and validate Git-versioned distributions
@@ -74,3 +78,43 @@ jobs:
           uv run --no-sync python scripts/release.py inspect dist/package
           uv run --no-sync twine check --strict dist/package/*
           uv run --no-sync python scripts/check_bootstrap_install.py dist/package
+
+  browser-gate:
+    name: Desktop Browser Gate (ubuntu-24.04, Python 3.12)
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+        with:
+          version: "0.12.22"
+          enable-cache: true
+          python-version: "3.12"
+          cache-suffix: ci-browser-ubuntu-24.04-py3.12
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Sync dependencies with [browser] extra (Zero pip)
+        run: uv sync --locked --extra browser
+
+      - name: Install Playwright Chromium
+        run: uv run playwright install --with-deps chromium
+
+      - name: Run Versioned Desktop Browser Tests (Zero Skips)
+        env:
+          NOUC_REQUIRE_BROWSER_TESTS: "1"
+        run: uv run pytest tests/test_browser_check.py -v
+
+      - name: Run CLI Desktop Browser Gate on Public Example
+        env:
+          NOUC_DEFAULT_LLM_MODEL: offline
+        run: |
+          uv run python examples/offline_walkthrough.py
+          uv run nouc check-browser dist/public-example/app.py --offline-html dist/public-example/app_offline_report.html --expect-baseline "691,900" --expect-shocked "761,090" --expect-invariant "6 rows"

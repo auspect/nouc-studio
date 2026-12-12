@@ -28,7 +28,9 @@ executable check or simplify the narrowest instruction file.
 ## 2. Privacy Boundary (Public Package Rule)
 
 `nouc friction` writes to `.nouc-studio/friction/journal.jsonl` with a local
-`.gitignore` (`*`). Never commit `.nouc-studio/friction/` to Git, never copy it
+`.gitignore` (`*`). To share one local journal across multiple Git worktrees on
+the same machine, point `NOUC_FRICTION_JOURNAL` to a local file outside the
+repository. Never commit `.nouc-studio/friction/` to Git, never copy it
 into `nouc build` outputs or packages, and never log credentials, client names,
 or raw business records. Only the resulting **generic adaptation** (a test,
 validator rule, or concise English instruction/skill update) belongs in Git.
@@ -63,18 +65,24 @@ validator rule, or concise English instruction/skill update) belongs in Git.
 | `execution` | Rule was clear and loaded, yet ignored | `none` on first occurrence; promote to `check` on recurrence |
 
 4. **Promote prose to executable checks on recurrence**: prose never reliably
-   prevents what prose already failed to prevent. Whenever `nouc friction summary`
-   flags a pattern under `promote_to_check`, write a failing test or gate check
-   instead of adding another paragraph to `AGENTS.md`.
+   prevents what prose already failed to prevent. Run `uv run nouc friction summary --strict`
+   (exits `1` whenever any recurring pattern still lacks an executable `check`
+   or `code` adaptation); write a failing test or gate check instead of adding
+   another paragraph to `AGENTS.md`.
 5. **Enforce instruction line budgets before adding prose**:
    ```bash
    uv run nouc friction audit-instructions
    ```
-   Keep always-loaded files (`AGENTS.md`) at or below **80 lines**. Before adding
-   a sentence, delete an obsolete or duplicated sentence. Write imperative rules
-   with brief reasons; keep anecdotes and dates in the local log or ADRs.
-6. **Record the adaptation decision** (including `rejected` proposals so they
-   are not repeated without new evidence):
+   Keep always-loaded files (`AGENTS.md`) at or below **80 lines** (enforced in
+   CI). Before adding a sentence, delete an obsolete or duplicated sentence.
+   Write imperative rules with brief reasons; keep anecdotes and dates in the
+   local log or ADRs.
+6. **Show the exact change and obtain user approval before editing**: present
+   the exact target file and proposed diff (or lines to add/remove) and apply it
+   only after explicit user agreement. If the user declines, record
+   `--layer none --status rejected` so the same proposal is not repeated without
+   new evidence.
+7. **Record the adaptation decision**:
    ```bash
    uv run nouc friction adapt <event_id> \
      --layer check \

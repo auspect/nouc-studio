@@ -103,7 +103,9 @@ def format_metric_value(val, unit_label: str) -> str:
     if unit_label == "%":
         return f"{{num:,.2f}}%"
     if unit_label in ("rows", "count", "sections"):
-        return f"{{int(round(num)):,}} {{unit_label}}"
+        if abs(num - round(num)) < 1e-6:
+            return f"{{int(round(num)):,}} {{unit_label}}"
+        return f"{{num:,.2f}} {{unit_label}}"
     if not unit_label:
         if abs(num - round(num)) < 1e-6:
             return f"{{int(round(num)):,}}"
@@ -544,6 +546,12 @@ if __name__ == "__main__":
 '''
 
 
+def _quote_cli_path(path: Path) -> str:
+    """Quote a filesystem path safely for PowerShell, cmd.exe, and POSIX shells."""
+    escaped = str(path).replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 class NotebookGenerator:
     """Writes evidence JSON artifacts, a clean Marimo 0.26+ notebook, and a marimo-export plan."""
 
@@ -600,6 +608,8 @@ class NotebookGenerator:
         notebook_path.write_text(notebook_source, encoding="utf-8")
         write_default_recording_plan(plan_path)
 
+        quoted_nb = _quote_cli_path(notebook_path)
+        quoted_rec = _quote_cli_path(self.output_dir / "recording")
         return GeneratedNotebookBundle(
             output_dir=str(self.output_dir),
             notebook_path=str(notebook_path),
@@ -607,7 +617,7 @@ class NotebookGenerator:
             traces_json_path=str(traces_json_path),
             qa_json_path=str(qa_json_path),
             recording_plan_path=str(plan_path),
-            launch_run_command=f"uv run nouc run {notebook_path}",
-            launch_edit_command=f"uv run nouc edit {notebook_path}",
-            export_recording_command=f"uv run nouc export {notebook_path} --output {self.output_dir / 'recording'}",
+            launch_run_command=f"uv run nouc run {quoted_nb}",
+            launch_edit_command=f"uv run nouc edit {quoted_nb}",
+            export_recording_command=f"uv run nouc export {quoted_nb} --output {quoted_rec} --replace",
         )

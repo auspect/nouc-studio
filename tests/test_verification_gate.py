@@ -229,3 +229,37 @@ def test_mak_flag_fails_closed_when_mak_is_missing_from_path(
 
     cli_res = CliRunner().invoke(cli_app, ["verify", str(nb), "--mak"])
     assert cli_res.exit_code == 1
+
+
+def test_verify_auto_detects_sibling_recording_for_scenario_checks_and_fails_when_absent(
+    tmp_path: Path,
+) -> None:
+    """`nouc verify app.py` without `--recording` auto-detects sibling `recording/` and still fails closed when absent."""
+    csv_path = tmp_path / "rev.csv"
+    csv_path.write_text("region,revenue\nNorth,100.0\nSouth,200.0\n", encoding="utf-8")
+    out_dir = tmp_path / "built"
+    pipeline = AnalysisPipeline(config=NoucConfig(project_root=tmp_path, default_llm_model="offline"))
+    report = pipeline.run(
+        user_need="Check revenue across baseline and scenario states",
+        input_paths=[csv_path],
+        output_dir=out_dir,
+        export_recording=True,
+        acceptance_checks=[
+            AcceptanceCheck(metric_id="metric_rev_sum_revenue", expected=300.0, state="baseline"),
+            AcceptanceCheck(metric_id="metric_rev_sum_revenue", expected=270.0, state="downside"),
+            AcceptanceCheck(metric_id="metric_rev_sum_revenue", expected=330.0, state="upside"),
+        ],
+    )
+    assert report.all_passed
+
+    runner = CliRunner()
+    # Without --recording, sibling recording/recording.json is auto-detected (fixes `pixi check-app`)
+    auto_res = runner.invoke(cli_app, ["verify", str(out_dir / "app.py")])
+    assert auto_res.exit_code == 0, auto_res.output
+    assert "recording_verify" in auto_res.output
+
+    # When sibling recording/ is removed, scenario checks still fail closed requiring --recording
+    shutil.rmtree(out_dir / "recording")
+    missing_res = runner.invoke(cli_app, ["verify", str(out_dir / "app.py")])
+    assert missing_res.exit_code == 1
+    assert "requires --recording" in missing_res.output or "FAIL" in missing_res.output

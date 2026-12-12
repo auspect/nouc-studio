@@ -390,6 +390,7 @@ class AnalysisPipeline:
             run_session=True,
             run_mak=run_mak,
             recording_dir=recording_dir,
+            auto_detect_recording=False,
         )
         disclosure_audits = [audit_explanation_disclosure(trace) for trace in traces]
         telemetry.append(

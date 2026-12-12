@@ -32,9 +32,17 @@ COUNT_TOKENS = frozenset({
     "transactions", "tx", "tickets", "ticket", "requests", "request",
     "headcount", "employees", "employee", "staff", "seats", "seat",
     "patients", "patient", "enrolled", "enrollments", "cohort", "cohorts",
-    "logos", "logo", "visits", "visit", "sessions", "session",
+    "logos", "logo", "visits", "visit", "visitors", "visitor",
+    "sessions", "session", "impressions", "impression", "downloads", "download",
+    "signups", "signup", "attendees", "attendee", "participants", "participant",
     "clicks", "click", "events", "event", "leads", "deals", "members",
-    "subscribers", "instances", "nodes", "pods", "gpus", "cpus", "cores",
+    "subscribers", "subscriptions", "subscription", "invoices", "invoice",
+    "shipments", "shipment", "deliveries", "delivery", "bookings", "booking",
+    "instances", "nodes", "pods", "gpus", "cpus", "cores",
+    "devices", "device", "servers", "server", "hosts", "host",
+    "jobs", "job", "alerts", "alert", "messages", "message",
+    "students", "student", "stores", "store", "batches", "batch",
+    "skus", "sku", "products", "product",
     "tokens", "calls", "queries", "errors", "failures", "incidents",
     "bugs", "issues", "cases", "samples", "subjects", "people", "persons",
     "sections",
@@ -92,29 +100,64 @@ def is_non_additive_measure(col_name: str) -> bool:
     return bool(tokens & NON_ADDITIVE_TOKENS) or any(re.fullmatch(r"p\d{2,3}", token) for token in tokens)
 
 
-def is_count_measure(col_name: str, dtype: str | None = None) -> bool:
-    """Detect discrete count columns that must never be scaled by percentage scenario shocks.
+def _column_is_non_negative_integer_valued(parquet_path: str, col_name: str) -> bool:
+    """Return True when a Parquet numeric column has >=1 non-null value and all are non-negative integers.
 
-    Counts include both explicit entity-count names (``customers``, ``orders``,
-    ``headcount``, ``enrolled_patients``, ``monthly_requests_k``, etc.) and
-    unrecognized integer columns that do not carry a monetary/continuous
-    magnitude name.
+    Catches count columns stored as floats (e.g. from Excel workbooks or CSVs with nulls).
+    """
+    pq = Path(parquet_path)
+    if not pq.is_file():
+        return False
+    series = pl.read_parquet(pq, columns=[col_name])[col_name].drop_nulls()
+    if series.len() == 0:
+        return False
+    if series.dtype.is_integer():
+        min_val = series.min()
+        return isinstance(min_val, (int, float)) and min_val >= 0
+    if series.dtype.is_float():
+        if not bool(series.is_finite().all()):
+            return False
+        non_neg = series >= 0.0
+        whole = (series - series.floor()) == 0.0
+        return bool((non_neg & whole).all())
+    return False
+
+
+def is_count_measure(
+    col_name: str,
+    dtype: str | None = None,
+    *,
+    integer_valued: bool = False,
+) -> bool:
+    """Detect discrete count columns that must not be scaled by percentage scenario shocks.
+
+    Counts include explicit entity-count names (``customers``, ``orders``,
+    ``visitors_total``, ``headcount``, ``enrolled_patients``, ``monthly_requests_k``, etc.)
+    plus unrecognized integer or non-negative whole-number float columns that do not carry
+    a continuous/monetary magnitude name.
     """
     if is_non_additive_measure(col_name):
         return False
     tokens = _column_tokens(col_name)
     if tokens & COUNT_TOKENS:
         return True
-    return is_integer_dtype(dtype) and not (tokens & CONTINUOUS_MAGNITUDE_TOKENS)
+    return (is_integer_dtype(dtype) or integer_valued) and not (tokens & CONTINUOUS_MAGNITUDE_TOKENS)
 
 
-def is_scalable_column(col_name: str, dtype: str | None = None) -> bool:
+def is_scalable_column(
+    col_name: str,
+    dtype: str | None = None,
+    *,
+    integer_valued: bool = False,
+) -> bool:
     """Single source of truth for whether a column may scale under a percentage scenario shock.
 
-    Non-additive measures (rates, ratios, latencies, prices, weights) and counts
-    (discrete entities or unrecognized integer columns) are never scaled.
+    Non-additive measures (rates, ratios, latencies, prices, weights) and detected counts
+    (discrete entities or unrecognized integer/whole-number columns) are never scaled.
     """
-    return (not is_non_additive_measure(col_name)) and (not is_count_measure(col_name, dtype))
+    return (not is_non_additive_measure(col_name)) and (
+        not is_count_measure(col_name, dtype, integer_valued=integer_valued)
+    )
 
 
 def scalable_columns_for_table(tbl: TabularArtifact) -> list[str]:
@@ -122,11 +165,21 @@ def scalable_columns_for_table(tbl: TabularArtifact) -> list[str]:
     return [
         col_name
         for col_name in tbl.numeric_summary
-        if is_scalable_column(col_name, tbl.dtypes.get(col_name))
+        if is_scalable_column(
+            col_name,
+            tbl.dtypes.get(col_name),
+            integer_valued=_column_is_non_negative_integer_valued(tbl.parquet_path, col_name),
+        )
     ]
 
 
-def infer_unit(col_name: str, aggregation: str, dtype: str | None = None) -> str:
+def infer_unit(
+    col_name: str,
+    aggregation: str,
+    dtype: str | None = None,
+    *,
+    integer_valued: bool = False,
+) -> str:
     """Infer an honest unit from column metadata, or ``''`` when no real unit is known."""
     _ = aggregation
     low = col_name.lower()
@@ -142,7 +195,7 @@ def infer_unit(col_name: str, aggregation: str, dtype: str | None = None) -> str
         return "months"
     if low.endswith("_days") or "days" in low:
         return "days"
-    if is_count_measure(col_name, dtype):
+    if is_count_measure(col_name, dtype, integer_valued=integer_valued):
         return "count"
     return ""
 
@@ -229,8 +282,9 @@ def plan_exploratory_metrics(
             col_null_ratio = tbl.null_ratios.get(col_name, 0.0)
             base_unc = round(1.5 + col_null_ratio * 25.0, 2)
             non_additive = is_non_additive_measure(col_name)
-            count_col = is_count_measure(col_name, col_dtype)
-            col_scalable = is_scalable_column(col_name, col_dtype)
+            integer_valued = _column_is_non_negative_integer_valued(tbl.parquet_path, col_name)
+            count_col = is_count_measure(col_name, col_dtype, integer_valued=integer_valued)
+            col_scalable = is_scalable_column(col_name, col_dtype, integer_valued=integer_valued)
             raw_values = _load_non_null_values(tbl.parquet_path, col_name, tbl.row_count)
 
             if not non_additive:
@@ -248,7 +302,7 @@ def plan_exploratory_metrics(
                         table_id=t_id,
                         column_name=col_name,
                         aggregation="sum",
-                        unit=infer_unit(col_name, "sum", col_dtype),
+                        unit=infer_unit(col_name, "sum", col_dtype, integer_valued=integer_valued),
                         is_count=count_col,
                         scalable=col_scalable,
                         formula_latex=rf"\Sigma_{{\text{{{latex_col}}}}} = \sum_{{i=1}}^{{N}} x_{{i,\text{{{latex_col}}}}}",
@@ -277,7 +331,7 @@ def plan_exploratory_metrics(
                     table_id=t_id,
                     column_name=col_name,
                     aggregation="mean",
-                    unit=infer_unit(col_name, "mean", col_dtype),
+                    unit=infer_unit(col_name, "mean", col_dtype, integer_valued=integer_valued),
                     is_count=count_col,
                     scalable=col_scalable,
                     formula_latex=rf"\mu_{{\text{{{latex_col}}}}} = \frac{{1}}{{N}} \sum_{{i=1}}^{{N}} x_{{i,\text{{{latex_col}}}}}",

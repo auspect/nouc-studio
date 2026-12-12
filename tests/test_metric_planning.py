@@ -209,3 +209,64 @@ def test_optional_llm_missing_extra_surfaces_explicit_warning(tmp_path: Path) ->
     assert specs
     assert len(warnings) == 1
     assert "llm" in warnings[0].lower() or "failed" in warnings[0].lower()
+
+
+def test_float_counts_stay_non_scalable_and_fractional_count_means_preserve_decimals(
+    tmp_path: Path,
+) -> None:
+    """Float-typed counts (`visitors_total`, unrecognized whole-number floats) do not scale, while fractional count means keep decimals."""
+    from nouc_studio.pipeline.planner import scalable_columns_for_table
+
+    csv_path = tmp_path / "float_counts.csv"
+    csv_path.write_text(
+        "segment,revenue,visitors_total,boxes_dispatched,orders\n"
+        "A,100000.0,100.0,10.0,100\n"
+        "B,200000.0,200.0,20.0,118\n"
+        "C,300000.0,300.0,30.0,150\n",
+        encoding="utf-8",
+    )
+    manifest = MultimodalIngestor(tmp_path / "data", LineageGraphEngine()).ingest_paths([csv_path])
+    tbl = manifest.tabular_artifacts[0]
+    assert scalable_columns_for_table(tbl) == ["revenue"]
+    assert is_count_measure("visitors_total", "Float64") is True
+    assert is_scalable_column("visitors_total", "Float64") is False
+    assert is_count_measure("boxes_dispatched", "Float64", integer_valued=True) is True
+    assert is_scalable_column("boxes_dispatched", "Float64", integer_valued=True) is False
+    assert is_scalable_column("revenue", "Float64", integer_valued=True) is True
+
+    # Verify generated app keeps visitors_total unscaled AND formats fractional count mean as 122.67 count
+    orders_csv = tmp_path / "orders_mean.csv"
+    orders_csv.write_text(
+        "segment,orders,visitors_total,revenue\n"
+        "A,100,100.0,100000.0\n"
+        "B,118,200.0,200000.0\n"
+        "C,150,300.0,300000.0\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "orders_app"
+    pipeline = AnalysisPipeline(config=NoucConfig(project_root=tmp_path, default_llm_model="offline"))
+    report = pipeline.run(
+        user_need="Audit orders, visitors, and revenue.",
+        input_paths=[orders_csv],
+        output_dir=out_dir,
+        export_recording=False,
+    )
+    assert report.all_passed
+
+    spec = importlib.util.spec_from_file_location("orders_gen_app", out_dir / "app.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    traces = json.loads((out_dir / "evidence" / "lineage_traces.json").read_text(encoding="utf-8"))
+    summary, _ = mod.evaluate_scenario(traces, 10.0, "All grades (A-F)")
+    by_id = {m["metric_id"]: m for m in summary["metrics"]}
+    assert by_id["metric_orders_mean_sum_orders"]["display_value"] == "368 count"
+    assert by_id["metric_orders_mean_mean_orders"]["display_value"] == "122.67 count"
+    assert by_id["metric_orders_mean_sum_visitors_total"]["scalable"] is False
+    assert by_id["metric_orders_mean_sum_visitors_total"]["value"] == pytest.approx(600.0)
+    assert by_id["metric_orders_mean_sum_revenue"]["scalable"] is True
+    assert by_id["metric_orders_mean_sum_revenue"]["value"] == pytest.approx(660000.0)
+
+    lineage = json.loads((out_dir / "evidence" / "lineage_graph.json").read_text(encoding="utf-8"))
+    assert mod.extract_scalable_columns(lineage) == {"orders_mean": ["revenue"]}

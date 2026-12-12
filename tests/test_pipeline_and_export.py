@@ -247,3 +247,42 @@ def test_generator_escapes_hostile_title_and_keeps_valid_python(tmp_path: Path) 
     assert "<img onerror=alert(1)>" not in rendered_html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in rendered_html
     assert "&lt;img onerror=alert(1)&gt;" in rendered_html
+
+
+def test_displayed_export_command_quotes_spaces_and_includes_replace(tmp_path: Path) -> None:
+    """Displayed CLI commands quote paths with spaces and include `--replace` for re-exporting."""
+    from typer.testing import CliRunner
+
+    from nouc_studio.cli import app as cli_app
+
+    csv_path = tmp_path / "sales.csv"
+    csv_path.write_text("region,revenue\nNorth,100.0\nSouth,200.0\n", encoding="utf-8")
+    out_dir = tmp_path / "my analysis app"
+
+    pipeline = AnalysisPipeline(config=NoucConfig(project_root=tmp_path, default_llm_model="offline"))
+    report = pipeline.run(
+        user_need="Check sales",
+        input_paths=[csv_path],
+        output_dir=out_dir,
+        export_recording=True,
+    )
+    assert report.all_passed
+    bundle = report.notebook_bundle
+    assert f'"{bundle.notebook_path}"' in bundle.launch_run_command
+    assert f'"{bundle.notebook_path}"' in bundle.launch_edit_command
+    assert f'"{bundle.notebook_path}"' in bundle.export_recording_command
+    assert f'"{out_dir / "recording"}"' in bundle.export_recording_command
+    assert "--replace" in bundle.export_recording_command
+
+    # Re-running `nouc export ... --replace` against the already-exported recording directory succeeds
+    re_export = CliRunner().invoke(
+        cli_app,
+        [
+            "export",
+            bundle.notebook_path,
+            "--output",
+            str(out_dir / "recording"),
+            "--replace",
+        ],
+    )
+    assert re_export.exit_code == 0, re_export.output

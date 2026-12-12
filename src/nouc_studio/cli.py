@@ -10,6 +10,7 @@ from typing import Annotated, cast
 
 import typer
 from rich.console import Console
+from rich.markup import escape as escape_markup
 from rich.panel import Panel
 from rich.table import Table
 
@@ -207,16 +208,16 @@ def build_command(
 
     lines = [
         "[bold green]Build and verification gates passed.[/bold green]",
-        f"- Notebook: [cyan]{report.notebook_bundle.notebook_path}[/cyan]",
-        f"- Lineage DAG ({report.lineage_node_count} nodes, {report.lineage_edge_count} edges): [cyan]{report.notebook_bundle.lineage_json_path}[/cyan]",
-        f"- Run App (Marimo 0.26+): [bold yellow]{report.notebook_bundle.launch_run_command}[/bold yellow]",
-        f"- Edit / Pair: [bold yellow]{report.notebook_bundle.launch_edit_command}[/bold yellow]",
-        f"- Lightweight Recording: [bold yellow]{report.notebook_bundle.export_recording_command}[/bold yellow]",
+        f"- Notebook: [cyan]{escape_markup(report.notebook_bundle.notebook_path)}[/cyan]",
+        f"- Lineage DAG ({report.lineage_node_count} nodes, {report.lineage_edge_count} edges): [cyan]{escape_markup(report.notebook_bundle.lineage_json_path)}[/cyan]",
+        f"- Run App (Marimo 0.26+): [bold yellow]{escape_markup(report.notebook_bundle.launch_run_command)}[/bold yellow]",
+        f"- Edit / Pair: [bold yellow]{escape_markup(report.notebook_bundle.launch_edit_command)}[/bold yellow]",
+        f"- Lightweight Recording: [bold yellow]{escape_markup(report.notebook_bundle.export_recording_command)}[/bold yellow]",
     ]
     if report.recording_report is not None:
         lines.append(
             f"- Verified Recording ({len(report.recording_report.states)} states, "
-            f"{report.recording_report.total_bytes} B): [cyan]{report.recording_report.output_dir}[/cyan]"
+            f"{report.recording_report.total_bytes} B): [cyan]{escape_markup(report.recording_report.output_dir)}[/cyan]"
         )
     console.print(Panel.fit("\n".join(lines), title="Nouc Analysis App"))
 
@@ -525,24 +526,35 @@ def friction_adapt_command(
 @friction_app.command("summary")
 def friction_summary_command(
     project_dir: Annotated[Path, typer.Option("--project-dir", help="Project root directory.")] = Path("."),
+    strict: Annotated[
+        bool,
+        typer.Option("--strict", help="Exit with code 1 when recurring irritants still lack an executable check."),
+    ] = False,
     as_json: Annotated[bool, typer.Option("--json", help="Print JSON summary.")] = False,
 ) -> None:
     """Summarize recurring irritants, patterns to promote to executable checks, and open/rejected proposals."""
     summary = summarize_friction(project_dir)
     if as_json:
         typer.echo(summary.model_dump_json(indent=2))
-        return
-    tbl = Table(title="Workflow Friction Summary")
-    tbl.add_column("Metric", style="cyan")
-    tbl.add_column("Value")
-    tbl.add_row("Total Events", str(summary.total_events))
-    tbl.add_row("Irritants / Incidents", f"{summary.irritant_count} / {summary.incident_count}")
-    tbl.add_row("Recurring Patterns", ", ".join(f"{k} (x{v})" for k, v in summary.recurring_patterns.items()) or "None")
-    tbl.add_row("Promote to Executable Check", ", ".join(summary.promote_to_check) or "None")
-    tbl.add_row("Ineffective Adaptations", "; ".join(summary.ineffective_adaptations) or "None")
-    tbl.add_row("Open Proposals", str(len(summary.open_proposals)))
-    tbl.add_row("Rejected Proposals", str(len(summary.rejected_proposals)))
-    console.print(tbl)
+    else:
+        tbl = Table(title="Workflow Friction Summary")
+        tbl.add_column("Metric", style="cyan")
+        tbl.add_column("Value")
+        tbl.add_row("Total Events", str(summary.total_events))
+        tbl.add_row("Irritants / Incidents", f"{summary.irritant_count} / {summary.incident_count}")
+        tbl.add_row("Recurring Patterns", ", ".join(f"{k} (x{v})" for k, v in summary.recurring_patterns.items()) or "None")
+        tbl.add_row("Promote to Executable Check", ", ".join(summary.promote_to_check) or "None")
+        tbl.add_row("Ineffective Adaptations", "; ".join(summary.ineffective_adaptations) or "None")
+        tbl.add_row("Open Proposals", str(len(summary.open_proposals)))
+        tbl.add_row("Rejected Proposals", str(len(summary.rejected_proposals)))
+        console.print(tbl)
+        if strict and summary.promote_to_check:
+            console.print(
+                f"Strict check failed: recurring patterns require an executable check: {', '.join(summary.promote_to_check)}",
+                markup=False,
+            )
+    if strict and summary.promote_to_check:
+        raise typer.Exit(code=1)
 
 
 @friction_app.command("audit-instructions")

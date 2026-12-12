@@ -98,6 +98,23 @@ def _clean_env() -> dict[str, str]:
     return env
 
 
+def _resolve_recording_dir(
+    notebook_path: Path,
+    recording_dir: Path | None,
+    *,
+    auto_detect: bool,
+) -> Path | None:
+    """Resolve an explicit recording path or auto-detect a sibling `recording/recording.json`."""
+    if recording_dir is not None:
+        return recording_dir
+    if not auto_detect:
+        return None
+    sibling = notebook_path.resolve().parent / "recording"
+    if (sibling / "recording.json").is_file():
+        return sibling
+    return None
+
+
 def _match_metric(metrics: list[dict[str, Any]], check: AcceptanceCheck) -> dict[str, Any] | None:
     if check.metric_id:
         for item in metrics:
@@ -565,8 +582,19 @@ class VerificationGate:
         run_session: bool = True,
         run_mak: bool = False,
         recording_dir: Path | None = None,
+        auto_detect_recording: bool = True,
     ) -> VerificationSuiteReport:
-        """Run the unified deterministic verification gate on a Marimo 0.26+ notebook."""
+        """Run the unified deterministic verification gate on a Marimo 0.26+ notebook.
+
+        When ``recording_dir`` is omitted and ``auto_detect_recording=True``, a sibling
+        ``recording/recording.json`` directory alongside ``notebook_path`` is automatically
+        picked up so scenario acceptance checks and SHA-256 recording digests are verified.
+        """
+        effective_recording = _resolve_recording_dir(
+            notebook_path,
+            recording_dir,
+            auto_detect=auto_detect_recording,
+        )
         checks: list[GateCheckResult] = [
             self.run_marimo_check(notebook_path),
             self.run_ruff_check(notebook_path),
@@ -582,7 +610,7 @@ class VerificationGate:
         oracle_check, oracle_monty = self.run_numeric_oracle(
             notebook_path,
             acceptance_checks=acceptance_checks,
-            recording_dir=recording_dir,
+            recording_dir=effective_recording,
         )
         if not oracle_check.skipped or acceptance_checks:
             checks.append(oracle_check)
@@ -593,8 +621,8 @@ class VerificationGate:
             checks.append(monty_check)
             monty_results.extend(extra_monty)
 
-        if recording_dir is not None:
-            checks.append(self.run_recording_verify(recording_dir))
+        if effective_recording is not None:
+            checks.append(self.run_recording_verify(effective_recording))
 
         return VerificationSuiteReport(
             target_path=str(notebook_path),

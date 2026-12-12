@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -16,18 +17,27 @@ from nouc_studio.config import NoucConfig
 from nouc_studio.pipeline.runner import AnalysisPipeline
 from nouc_studio.verification.browser import (
     BrowserScenarioStep,
-    find_browser_executable,
     inspect_page_overflow,
+    resolve_launch_kwargs,
     run_browser_check,
 )
 
 HAS_PLAYWRIGHT = importlib.util.find_spec("playwright") is not None
+REQUIRE_BROWSER = os.environ.get("NOUC_REQUIRE_BROWSER_TESTS", "").strip() == "1"
 ROOT = Path(__file__).resolve().parents[1]
 
 
-@pytest.mark.skipif(not HAS_PLAYWRIGHT, reason="Playwright not installed (install nouc-studio[browser]).")
+def _require_playwright() -> None:
+    if HAS_PLAYWRIGHT:
+        return
+    if REQUIRE_BROWSER:
+        pytest.fail("NOUC_REQUIRE_BROWSER_TESTS=1 is set, but Playwright is not installed.")
+    pytest.skip("Playwright not installed (install nouc-studio[browser]).")
+
+
 def test_element_overflow_detector_fails_on_clipped_nowrap_cards_at_1280(tmp_path: Path) -> None:
     """Negative test: element-level overflow MUST catch clipped flex cards even when scrollWidth == innerWidth."""
+    _require_playwright()
     sync_playwright = importlib.import_module("playwright.sync_api").sync_playwright
 
     broken_html = tmp_path / "clipped_cards.html"
@@ -46,12 +56,8 @@ def test_element_overflow_detector_fails_on_clipped_nowrap_cards_at_1280(tmp_pat
         encoding="utf-8",
     )
 
-    exe = find_browser_executable()
-    launch_kwargs = {"headless": True, "args": ["--disable-gpu", "--no-first-run", "--no-proxy-server"]}
-    if exe:
-        launch_kwargs["executable_path"] = exe
-
     with sync_playwright() as pw:
+        launch_kwargs, _ = resolve_launch_kwargs(pw)
         browser = pw.chromium.launch(**launch_kwargs)
         try:
             page = browser.new_page(viewport={"width": 1280, "height": 800})
@@ -65,9 +71,9 @@ def test_element_overflow_detector_fails_on_clipped_nowrap_cards_at_1280(tmp_pat
             browser.close()
 
 
-@pytest.mark.skipif(not HAS_PLAYWRIGHT, reason="Playwright not installed (install nouc-studio[browser]).")
 def test_run_browser_check_fails_on_intentionally_clipped_marimo_app(tmp_path: Path) -> None:
     """Negative end-to-end test: `run_browser_check` fails on a Marimo app with clipped nowrap stat cards."""
+    _require_playwright()
     broken_nb = tmp_path / "broken_cards.py"
     broken_nb.write_text(
         """import marimo
@@ -111,9 +117,9 @@ if __name__ == "__main__":
     assert any(issue.right > 1280 for issue in report.overflow_issues)
 
 
-@pytest.mark.skipif(not HAS_PLAYWRIGHT, reason="Playwright not installed (install nouc-studio[browser]).")
 def test_nouc_check_browser_passes_on_generated_app_and_offline_html(tmp_path: Path) -> None:
     """Positive test: fixed 3-card wrapping layout + tab persistence + SQL hardening pass at 1440x900 & 1280x800."""
+    _require_playwright()
     out_dir = tmp_path / "browser_walkthrough"
     pipeline = AnalysisPipeline(config=NoucConfig(project_root=ROOT, default_llm_model="offline"))
     report = pipeline.run(

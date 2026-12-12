@@ -10,11 +10,12 @@ example-build = { cmd = "uv run --locked python examples/offline_walkthrough.py"
 app = { cmd = "uv run --locked nouc run", env = { NOUC_NOTEBOOK = "dist/public-example/app.py" }, description = "Open the example natively in Marimo 0.26+, or pass another app.py path." }
 edit = { cmd = "uv run --locked nouc edit", env = { NOUC_NOTEBOOK = "dist/public-example/app.py" }, description = "Edit the notebook with Marimo --watch (supports marimo pair)." }
 export-app = { cmd = "uv run --locked nouc export dist/public-example/app.py --output dist/public-example/recording --replace", description = "Record verified multi-state outputs with marimo-export." }
-check-app = { cmd = "uv run --locked nouc verify dist/public-example/app.py --ty", description = "Run the Marimo 0.26+ verification gate without starting a server." }
+check-app = { cmd = "uv run --locked nouc verify dist/public-example/app.py --ty", description = "Run the Marimo 0.26+ verification gate (auto-detecting sibling recording/) without starting a server." }
+check-instructions = { cmd = "uv run --locked nouc friction audit-instructions", description = "Enforce the line budget on always-loaded agent instructions." }
 check-lint = "uv run --locked ruff check src tests scripts examples/offline_walkthrough.py examples/ui_contract.py"
 check-types = "uv run --locked ty check src tests scripts examples/offline_walkthrough.py examples/ui_contract.py"
 test = "uv run --locked pytest -q"
-verify-all = { depends-on = ["check-lint", "check-types", "test"] }
+verify-all = { depends-on = ["check-lint", "check-types", "check-instructions", "test"] }
 
 [dependencies]
 python = ">=3.12,<3.14"
